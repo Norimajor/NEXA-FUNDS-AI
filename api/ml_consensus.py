@@ -416,7 +416,6 @@ def _analyze_multi_timeframe(batch: MultiTimeframeCandleBatch) -> dict:
     swing_plan = execution_plans.get("M15", {})
     scalp_zone_valid = (
         h1_trend_usable
-        and scalp_signal == trend
         and scalp_plan.get("tradable")
         and scalp_plan.get("direction") == trend
         and float(scalp_plan.get("entry_zone_low") or 0.0) > 0
@@ -425,7 +424,6 @@ def _analyze_multi_timeframe(batch: MultiTimeframeCandleBatch) -> dict:
     )
     swing_zone_valid = (
         h1_trend_usable
-        and swing_signal == trend
         and swing_plan.get("tradable")
         and swing_plan.get("direction") == trend
         and float(swing_plan.get("entry_zone_low") or 0.0) > 0
@@ -530,7 +528,11 @@ def _analyze_multi_timeframe(batch: MultiTimeframeCandleBatch) -> dict:
         "poi_direction": signal if signal in {"BUY", "SELL"} and valid_zone else "NONE",
         "poi_reason": (
             f"{mode} learned POI and exit plan from {selected_plan.get('model_version', 'unavailable')}"
-            if valid_zone else "No validated learned execution plan; structural zones are not used as POI"
+            if valid_zone else (
+                f"H1 {trend} wait: validated M1/M15 POI available, but paired lower-TF confluence is not aligned"
+                if h1_trend_usable and (scalp_zone_valid or swing_zone_valid)
+                else "No validated learned execution plan; structural zones are not used as POI"
+            )
         ),
         "entry_direction": signal if entry_triggered else "WAIT",
         "entry_triggered": int(entry_triggered),

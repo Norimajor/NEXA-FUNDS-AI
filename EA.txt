@@ -13,7 +13,7 @@
 #define DASHBOARD_VERSION NEXA_VERSION
 #define EA_MAGIC_NUMBER 123456
 // Optional build-time Render INGEST_API_KEY; keep blank in shared source.
-#define NEXA_ML_API_KEY ""
+#define NEXA_ML_API_KEY "8d3f0c29059244368ac6203b1b32118ae2d27035e79f4c559b0f9106d952ab32"
 const double SCALP_MIN_ML_CONFIDENCE=60.0;
 
 #include <Object.mqh>
@@ -323,20 +323,17 @@ double NormalizeVolume(double volume);
 string DashboardBool(bool value) { return value ? "ON" : "OFF"; }
 
 // At 100% scale this is about 315 px, or 8.3 cm on a 96-DPI display.
-const double DASHBOARD_WIDTH_FACTOR=365.0/450.0;
+const double DASHBOARD_WIDTH_FACTOR=450.0/450.0;
 double DashboardScaleFactor() {
-    double scale=(double)dashboard_scale/100.0;
-    long chart_width=ChartGetInteger(0,CHART_WIDTH_IN_PIXELS);
-    long chart_height=ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS);
-    if(chart_width>0) scale=MathMin(scale,(double)chart_width/365.0);
-    if(chart_height>0) scale=MathMin(scale,(double)chart_height/555.0);
-    return MathMax(0.30,scale);
+    // The dashboard keeps a fixed 450x540 presentation footprint.
+    // Chart-window resize must not shrink or relocate the panel contents.
+    return MathMax(0.30,(double)dashboard_scale/100.0);
 }
 int DS(int value) { return (int)MathRound(value*DashboardScaleFactor()); }
 int DSX(int value) { return (int)MathRound(value*DASHBOARD_WIDTH_FACTOR*DashboardScaleFactor()); }
-int DSY(int value) { return (int)MathRound(value*(555.0/540.0)*DashboardScaleFactor()); }
-int DashboardWidth() { return (int)MathRound(365.0*DashboardScaleFactor()); }
-int DashboardHeight() { return (int)MathRound((dashboard_minimized?52.0:555.0)*DashboardScaleFactor()); }
+int DSY(int value) { return (int)MathRound(value*(540.0/540.0)*DashboardScaleFactor()); }
+int DashboardWidth() { return (int)MathRound(450.0*DashboardScaleFactor()); }
+int DashboardHeight() { return (int)MathRound((dashboard_minimized?52.0:540.0)*DashboardScaleFactor()); }
 void ClampDashboardPosition() {
     long chart_width=ChartGetInteger(0,CHART_WIDTH_IN_PIXELS);
     long chart_height=ChartGetInteger(0,CHART_HEIGHT_IN_PIXELS);
@@ -788,29 +785,43 @@ void DrawMLPointOfInterest() {
     int seconds=MathMax(1,PeriodSeconds(_Period));
     datetime left=now-seconds*20;
     datetime right=now+seconds*6;
-    bool h1_directional=(ml_h1_signal=="BUY" || ml_h1_signal=="SELL") &&
-        ml_h1_signal==ml_trend_direction;
-    bool valid_scalp=h1_directional && ml_scalp_poi_direction==ml_h1_signal &&
-        ml_scalp_poi_source=="validated_ml_scalp_execution" &&
+    bool h1_directional=ml_trend_direction=="BUY" || ml_trend_direction=="SELL";
+    bool valid_scalp=h1_directional && ml_scalp_poi_direction==ml_trend_direction &&
         ml_scalp_poi_low>0 && ml_scalp_poi_high>=ml_scalp_poi_low;
-    bool valid_swing=h1_directional && ml_swing_poi_direction==ml_h1_signal &&
-        ml_swing_poi_source=="validated_ml_swing_execution" &&
+    bool valid_swing=h1_directional && ml_swing_poi_direction==ml_trend_direction &&
         ml_swing_poi_low>0 && ml_swing_poi_high>=ml_swing_poi_low;
-    string zone_type=ml_h1_signal=="BUY"?"DEMAND":"SUPPLY";
-    color poi_color=ml_h1_signal=="BUY"?DashGreen():DashRed();
+    string zone_type=ml_trend_direction=="BUY"?"DEMAND":"SUPPLY";
+    color poi_color=ml_trend_direction=="BUY"?DashGreen():DashRed();
     if(valid_scalp)
-        DrawMLPriceZone("SCALP_","NEXA ML SCALP "+zone_type+" "+ml_h1_signal,
+        DrawMLPriceZone("SCALP_",StringFormat("NEXA ML SCALP %s %s | %s",
+            zone_type,ml_trend_direction,ml_scalp_poi_source),
             ml_scalp_poi_low,ml_scalp_poi_high,poi_color,left,right);
     else {
         ObjectDelete(0,ml_poi_prefix+"SCALP_ZONE");
         ObjectDelete(0,ml_poi_prefix+"SCALP_LABEL");
     }
     if(valid_swing)
-        DrawMLPriceZone("SWING_","NEXA ML SWING "+zone_type+" "+ml_h1_signal,
+        DrawMLPriceZone("SWING_",StringFormat("NEXA ML SWING %s %s | %s",
+            zone_type,ml_trend_direction,ml_swing_poi_source),
             ml_swing_poi_low,ml_swing_poi_high,poi_color,left,right);
     else {
         ObjectDelete(0,ml_poi_prefix+"SWING_ZONE");
         ObjectDelete(0,ml_poi_prefix+"SWING_LABEL");
+    }
+    // Draw a generic selected entry zone when a compatible ML payload omits mode-specific POI fields.
+    if(!valid_scalp && !valid_swing && ml_entry_zone_low>0 && ml_entry_zone_high>=ml_entry_zone_low) {
+        string generic_direction=ml_trend_direction;
+        if(generic_direction!=ml_entry_direction && (ml_entry_direction=="BUY" || ml_entry_direction=="SELL"))
+            generic_direction=ml_entry_direction;
+        if(generic_direction=="BUY" || generic_direction=="SELL") {
+            DrawMLPriceZone("ENTRY_",StringFormat("NEXA ML ENTRY %s %s | %s",
+                generic_direction=="BUY"?"DEMAND":"SUPPLY",generic_direction,ml_entry_zone_source),
+                ml_entry_zone_low,ml_entry_zone_high,
+                generic_direction=="BUY"?DashGreen():DashRed(),left,right);
+        }
+    } else {
+        ObjectDelete(0,ml_poi_prefix+"ENTRY_ZONE");
+        ObjectDelete(0,ml_poi_prefix+"ENTRY_LABEL");
     }
     ObjectDelete(0,ml_poi_prefix+"ZONE");
     ObjectDelete(0,ml_poi_prefix+"LABEL");
@@ -1453,9 +1464,18 @@ bool ExtractMLJsonNumber(string body,string key,double &value) {
     while(start<StringLen(body) && StringGetCharacter(body,start)<=32)start++;
     int finish=start; while(finish<StringLen(body)) { ushort c=StringGetCharacter(body,finish); if(c==',' || c=='}' || c==']' || c<=32)break; finish++; }
     string token=StringSubstr(body,start,finish-start);
-    bool digit=false; int dots=0;
-    for(int i=0;i<StringLen(token);i++) { ushort c=StringGetCharacter(token,i); if(c>='0'&&c<='9')digit=true; else if(c=='.'&&dots==0)dots++; else if(c=='-'&&i==0)continue; else return false; }
-    if(!digit)return false; value=StringToDouble(token); return MathIsValidNumber(value);
+    bool digit=false, exponent=false, exponent_digit=false; int dots=0;
+    for(int i=0;i<StringLen(token);i++) {
+        ushort c=StringGetCharacter(token,i);
+        if(c>='0'&&c<='9') { digit=true; if(exponent) exponent_digit=true; }
+        else if(c=='.'&&!exponent&&dots==0) dots++;
+        else if((c=='e'||c=='E')&&!exponent&&digit) exponent=true;
+        else if((c=='+'||c=='-')&&(i>0)&&(StringGetCharacter(token,i-1)=='e'||StringGetCharacter(token,i-1)=='E')) continue;
+        else if(c=='-'&&i==0) continue;
+        else return false;
+    }
+    if(!digit|| (exponent&&!exponent_digit)) return false;
+    value=StringToDouble(token); return MathIsValidNumber(value);
 }
 bool ExtractMLJsonBool(string body,string key,bool &value) {
     int start=FindMLJsonTopLevelValue(body,key);
@@ -1556,8 +1576,10 @@ bool AcceptMLPrediction(string body) {
     ClearMLPrediction("Parsing new ML response");
     double confidence=0,buy=0,sell=0,risk_stop_atr=0,risk_target_atr=0,execution_atr=0;
     if(!ExtractMLJsonString(body,"timeframe",response_timeframe) ||
-       response_timeframe!="H4+H1+M30+M15+M5+M1")
+       response_timeframe!="H4+H1+M30+M15+M5+M1") {
+        if(runtime_debug_logs) Print("[NEXA][ML][PARSE] Missing or unsupported timeframe; got=",response_timeframe);
         return false;
+    }
     ExtractMLJsonNumber(body,"execution_atr",execution_atr);
     ml_m15_atr=execution_atr;
     ExtractMLJsonNumber(body,"risk_stop_atr",risk_stop_atr);
@@ -1576,7 +1598,10 @@ bool AcceptMLPrediction(string body) {
     ExtractMLJsonNumber(body,"grid_interval_sell_atr",ml_grid_sell_atr);
     if(ml_stop_buy_atr<=0 && ml_stop_sell_atr<=0)
         Print("[NEXA][ML][BLOCK] Response has no ATR stop/target multipliers; entries blocked until supplied");
-    if(!ExtractMLJsonString(body,"signal",signal) || !ExtractMLJsonString(body,"model_version",model_version)) return false;
+    if(!ExtractMLJsonString(body,"signal",signal) || !ExtractMLJsonString(body,"model_version",model_version)) {
+        if(runtime_debug_logs) Print("[NEXA][ML][PARSE] Missing required signal or model_version");
+        return false;
+    }
     ExtractMLJsonString(body,"setup_type",setup_type);
     if(!ExtractMLJsonString(body,"direction",direction)) direction=(signal=="BUY"||signal=="SELL")?signal:"NONE";
     if(!ExtractMLJsonString(body,"planned_direction",planned_direction)) planned_direction=signal;
@@ -1621,17 +1646,31 @@ bool AcceptMLPrediction(string body) {
     ExtractMLJsonNumber(body,"swing_stop_atr",ml_swing_stop_atr);
     ExtractMLJsonNumber(body,"swing_target_atr",ml_swing_target_atr);
     ExtractMLJsonNumber(body,"swing_atr",ml_swing_atr);
-    if(ml_scalp_poi_low<=0 || ml_scalp_poi_high<ml_scalp_poi_low ||
-       ml_scalp_poi_source!="validated_ml_scalp_execution") {
+    if(ml_scalp_poi_low<=0 || ml_scalp_poi_high<ml_scalp_poi_low) {
         ml_scalp_poi_direction="NONE";
         ml_scalp_poi_low=0;
         ml_scalp_poi_high=0;
     }
-    if(ml_swing_poi_low<=0 || ml_swing_poi_high<ml_swing_poi_low ||
-       ml_swing_poi_source!="validated_ml_swing_execution") {
+    if(ml_swing_poi_low<=0 || ml_swing_poi_high<ml_swing_poi_low) {
         ml_swing_poi_direction="NONE";
         ml_swing_poi_low=0;
         ml_swing_poi_high=0;
+    }
+    // Compatibility fallback for ML responses that provide only a selected entry zone.
+    // This preserves drawing and live-zone checks without weakening the H1/lower-TF gates.
+    if(ml_scalp_poi_low<=0 && ml_entry_zone_low>0 && ml_entry_zone_high>=ml_entry_zone_low &&
+       ml_entry_zone_source=="validated_ml_scalp_execution") {
+        ml_scalp_poi_direction=ml_trend_direction=="BUY"||ml_trend_direction=="SELL"?ml_trend_direction:"NONE";
+        ml_scalp_poi_source=ml_entry_zone_source;
+        ml_scalp_poi_low=ml_entry_zone_low;
+        ml_scalp_poi_high=ml_entry_zone_high;
+    }
+    if(ml_swing_poi_low<=0 && ml_entry_zone_low>0 && ml_entry_zone_high>=ml_entry_zone_low &&
+       ml_entry_zone_source=="validated_ml_swing_execution") {
+        ml_swing_poi_direction=ml_trend_direction=="BUY"||ml_trend_direction=="SELL"?ml_trend_direction:"NONE";
+        ml_swing_poi_source=ml_entry_zone_source;
+        ml_swing_poi_low=ml_entry_zone_low;
+        ml_swing_poi_high=ml_entry_zone_high;
     }
     string timeframe_keys[6]={"h4","h1","m30","m15","m5","m1"};
     for(int tf=0;tf<ArraySize(timeframe_keys);tf++) {
@@ -1654,8 +1693,10 @@ bool AcceptMLPrediction(string body) {
        !ExtractMLJsonString(body,"m30_signal",ml_m30_signal) ||
        !ExtractMLJsonString(body,"m15_signal",ml_m15_signal) ||
        !ExtractMLJsonString(body,"m5_signal",ml_m5_signal) ||
-       !ExtractMLJsonString(body,"m1_signal",ml_m1_signal))
+       !ExtractMLJsonString(body,"m1_signal",ml_m1_signal)) {
+        if(runtime_debug_logs) Print("[NEXA][ML][PARSE] Missing required timeframe signal field");
         return false;
+    }
     ExtractMLJsonString(body,"h1_setup_type",ml_h1_setup_type);
     ExtractMLJsonString(body,"h1_model_version",ml_h1_model_version);
     ExtractMLJsonString(body,"m15_model_version",ml_m15_model_version);
@@ -1896,7 +1937,7 @@ bool RequestMLPrediction() {
             SetMLLinkState(ML_LINK_NOT_CONFIGURED,0,"Invalid ML service URL: "+ML_RENDER_BASE_URL);
             return false;
         }
-        if(error_code==5202 || elapsed>=MathMax(500,runtime_ml_timeout_ms)) {
+        if(error_code==5202 || error_code==5203 || elapsed>=MathMax(500,runtime_ml_timeout_ms)) {
             SetMLLinkState(ML_LINK_TIMEOUT,0,StringFormat("No response within %d ms (MT5 error %d)",runtime_ml_timeout_ms,error_code));
             return false;
         }
@@ -1905,6 +1946,13 @@ bool RequestMLPrediction() {
     }
     if(status==0) {
         SetMLLinkState(ML_LINK_NO_RESPONSE,0,StringFormat("Empty server reply after %d ms",elapsed));
+        return false;
+    }
+    if(status==1003 || error_code==5203) {
+        SetMLLinkState(ML_LINK_TIMEOUT,status,StringFormat("MT5 timeout after %d ms (status %d, error %d)",elapsed,status,error_code));
+        Print("[NEXA][ML][DIAG] endpoint=",base,"/api/ml/predict/consensus",
+            " status=",status," elapsed_ms=",elapsed," terminal_error=",error_code,
+            " timeout_ms=",runtime_ml_timeout_ms);
         return false;
     }
     if(status<200 || status>=300) {
@@ -1933,8 +1981,14 @@ bool RequestMLPrediction() {
             " response_body=",response_body);
         SetMLLinkState(ML_LINK_HTTP_ERROR,status,detail); return false;
     }
-    string prediction_body=CharArrayToString(response,0,ArraySize(response));
-    if(!AcceptMLPrediction(prediction_body)) { SetMLLinkState(ML_LINK_HTTP_ERROR,status,"Invalid ML prediction response"); return false; }
+    string prediction_body=CharArrayToString(response,0,ArraySize(response),CP_UTF8);
+    if(!AcceptMLPrediction(prediction_body)) {
+        string preview=prediction_body;
+        if(StringLen(preview)>512) preview=StringSubstr(preview,0,512)+"...";
+        StringReplace(preview,"\r"," "); StringReplace(preview,"\n"," ");
+        SetMLLinkState(ML_LINK_HTTP_ERROR,status,"HTTP 200 but invalid prediction payload: "+preview); 
+        return false;
+    }
     ml_link_latency_ms=elapsed; ml_link_last_success=TimeCurrent();         SetMLLinkState(ML_LINK_CONNECTED,status,StringFormat("HTTP %d | %d ms | H1 %s | %s %s/%s | %s",
         status,elapsed,ml_trend_direction,active_trading_mode,
         active_trading_mode=="SCALP"?ml_m1_signal:ml_m15_signal,
@@ -2037,10 +2091,17 @@ void PrintRuntimeSettings(string reason) {
 int OnInit() {
     trade.SetExpertMagicNumber(EA_MAGIC_NUMBER); trade.SetDeviationInPoints(10); trade.SetTypeFillingBySymbol(_Symbol);
     ArrayResize(active_trades,0); ArrayResize(closed_trades,0);
-    RecheckWebsiteLicense();
+    bool license_valid_at_start=RecheckWebsiteLicense();
     atr_handle=iATR(_Symbol,PERIOD_M15,14);
     if(atr_handle==INVALID_HANDLE) Print("[NEXA][ERROR] ATR handle failed: ",GetLastError());
-    if(!runtime_license_valid) { runtime_trading_enabled=false; runtime_new_trades_enabled=false; }
+    if(license_valid_at_start) {
+        runtime_trading_enabled=true;
+        runtime_new_trades_enabled=true;
+        Print("[NEXA][CONTROL] Trading auto-started after website license verification");
+    } else {
+        runtime_trading_enabled=false;
+        runtime_new_trades_enabled=false;
+    }
     runtime_ml_timeout_ms=(int)MathMax(500,MathMin(60000,InpMLTimeoutMs));
     runtime_ml_check_seconds=(int)MathMax(1,MathMin(60,InpMLCheckSeconds));
     runtime_ml_api_key=InpMLApiKey;

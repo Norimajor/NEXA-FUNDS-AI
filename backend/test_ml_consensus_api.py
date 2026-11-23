@@ -389,6 +389,46 @@ class MlConsensusApiTests(unittest.TestCase):
         self.assertEqual(result["swing_poi_low"], 99.5)
         self.assertEqual(result["swing_stop_atr"], 1.0)
 
+    def test_directional_h1_shows_poi_while_lower_timeframe_waits(self):
+        candle = self.payload["h1_candles"]
+        payload = {
+            **self.payload,
+            "h4_candles": candle,
+            "m30_candles": candle,
+            "m5_candles": candle,
+            "m1_candles": candle,
+            "operating_mode": "AUTO",
+        }
+        h1_sell = deepcopy(self.h1_result)
+        h1_sell.update(trend_direction="SELL", trend_strength=0.8, signal="SELL", direction="SELL", confidence=72.0)
+        h4_sell = deepcopy(h1_sell)
+        m30_wait = deepcopy(self.m15_result)
+        m30_wait.update(signal="WAIT", direction="NONE", confidence=40.0)
+        m15_wait = deepcopy(m30_wait)
+        m5_wait = deepcopy(m30_wait)
+        m1_wait = deepcopy(m30_wait)
+        with (
+            patch.object(ml_consensus, "INGEST_API_KEY", ""),
+            self._execution_plan_patches("SELL"),
+            patch.object(
+                ml_consensus,
+                "_prepare_and_analyze",
+                side_effect=[h4_sell, h1_sell, m30_wait, m15_wait, m5_wait, m1_wait],
+            ),
+        ):
+            response = self.client.post("/api/ml/predict/consensus", json=payload)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["trend_direction"], "SELL")
+        self.assertEqual(result["recommended_mode"], "WAIT")
+        self.assertEqual(result["signal"], "WAIT")
+        self.assertEqual(result["scalp_poi_direction"], "SELL")
+        self.assertGreater(result["scalp_poi_low"], 0.0)
+        self.assertEqual(result["swing_poi_direction"], "SELL")
+        self.assertGreater(result["swing_poi_low"], 0.0)
+        self.assertIn("lower-TF confluence is not aligned", result["poi_reason"])
+
     def test_six_timeframe_range_blocks_scalp_until_h1_has_direction(self):
         candle = self.payload["h1_candles"]
         payload = {
