@@ -408,6 +408,117 @@ class MlConsensusApiTests(unittest.TestCase):
         self.assertEqual(result["swing_poi_low"], 99.5)
         self.assertEqual(result["swing_stop_atr"], 1.0)
 
+    def test_non_xau_pair_gets_explicitly_unvalidated_structural_zones(self):
+        candle = self.payload["h1_candles"]
+        payload = {
+            **self.payload,
+            "symbol": "GBPUSD",
+            "h4_candles": candle,
+            "m30_candles": candle,
+            "m5_candles": candle,
+            "m1_candles": candle,
+            "operating_mode": "AUTO",
+        }
+        analysis = deepcopy(self.m15_result)
+        analysis.update(
+            price=100.0,
+            atr=0.5,
+            candle_low=99.5,
+            candle_high=100.5,
+            features={
+                "ema_distance_20_50": 1.0,
+                "ema_distance_50_200": 1.0,
+                "price_distance_ema50": 1.0,
+                "return_20": 1.0,
+                "structure_bull": 1.0,
+                "structure_bear": 0.0,
+                "swing_high_change_atr": 1.0,
+                "swing_low_change_atr": 1.0,
+            },
+            structure={"last_swing_low": 99.8, "last_swing_high": 100.2},
+        )
+        with (
+            patch.object(ml_consensus, "INGEST_API_KEY", ""),
+            patch.object(
+                ml_consensus,
+                "_prepare_and_analyze",
+                side_effect=[deepcopy(analysis) for _ in range(6)],
+            ),
+        ):
+            response = self.client.post("/api/ml/predict/consensus", json=payload)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["symbol"], "GBPUSD")
+        self.assertEqual(result["trend_direction"], "BUY")
+        self.assertEqual(result["recommended_mode"], "SWING")
+        self.assertEqual(result["execution_model_status"], "unvalidated_structural")
+        self.assertEqual(result["validation_status"], "not_validated")
+        self.assertEqual(
+            result["entry_zone_source"],
+            "unvalidated_structural_swing_execution",
+        )
+        self.assertGreater(result["entry_zone_low"], 0)
+        self.assertGreater(result["entry_zone_high"], result["entry_zone_low"])
+        self.assertGreaterEqual(len(result["structural_zones"]), 2)
+        self.assertTrue(all(
+            zone["model_status"] == "unvalidated_structural"
+            and zone["validation_status"] == "not_validated"
+            for zone in result["structural_zones"]
+        ))
+
+        with patch.object(ml_consensus, "INGEST_API_KEY", ""):
+            zones_response = self.client.get("/api/ml/zones/GBPUSD")
+        self.assertEqual(zones_response.status_code, 200, zones_response.text)
+        zones_result = zones_response.json()
+        self.assertTrue(zones_result["has_zones"])
+        self.assertIn("unvalidated structural", zones_result["reason"])
+        self.assertTrue(any(
+            zone["model_status"] == "unvalidated_structural"
+            for zone in zones_result["zones"]
+        ))
+
+    def test_non_xau_range_still_publishes_both_structural_zone_sides(self):
+        candle = self.payload["h1_candles"]
+        payload = {
+            **self.payload,
+            "symbol": "EURUSD",
+            "h4_candles": candle,
+            "m30_candles": candle,
+            "m5_candles": candle,
+            "m1_candles": candle,
+        }
+        analysis = deepcopy(self.m15_result)
+        analysis.update(
+            price=1.1,
+            atr=0.01,
+            features={},
+            structure={"last_swing_low": 1.095, "last_swing_high": 1.105},
+        )
+        with (
+            patch.object(ml_consensus, "INGEST_API_KEY", ""),
+            patch.object(
+                ml_consensus,
+                "_prepare_and_analyze",
+                side_effect=[deepcopy(analysis) for _ in range(6)],
+            ),
+        ):
+            response = self.client.post("/api/ml/predict/consensus", json=payload)
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["trend_direction"], "RANGE")
+        self.assertEqual(result["recommended_mode"], "WAIT")
+        self.assertTrue(result["structural_zones"])
+        self.assertGreater(result["m15_demand_low"], 0)
+        self.assertGreater(result["m15_supply_low"], 0)
+        directions = {zone["direction"] for zone in result["structural_zones"]}
+        self.assertEqual(directions, {"BUY", "SELL"})
+        with patch.object(ml_consensus, "INGEST_API_KEY", ""):
+            zones_response = self.client.get("/api/ml/zones/EURUSD")
+        self.assertEqual(zones_response.status_code, 200, zones_response.text)
+        self.assertTrue(zones_response.json()["has_zones"])
+
     def test_directional_h1_shows_poi_while_lower_timeframe_waits(self):
         candle = self.payload["h1_candles"]
         payload = {
@@ -504,8 +615,8 @@ class MlConsensusApiTests(unittest.TestCase):
         self.assertEqual(result["scalp_poi_direction"], "NONE")
         self.assertEqual(result["swing_poi_direction"], "NONE")
         self.assertFalse(result["entry_triggered"])
-        self.assertNotIn("demand_low", result["timeframes"]["h4"])
-        self.assertNotIn("supply_high", result["timeframes"]["h4"])
+        self.assertEqual(result["timeframes"]["h4"]["demand_low"], 0.0)
+        self.assertEqual(result["timeframes"]["h4"]["supply_high"], 0.0)
         self.assertEqual(result["poi_direction"], "NONE")
         self.assertEqual(result["m1_poi_direction"], "BUY")
 
@@ -551,7 +662,10 @@ class MlConsensusApiTests(unittest.TestCase):
         self.assertEqual(result["poi_direction"], "NONE")
         self.assertEqual(result["entry_zone_low"], 0.0)
         self.assertEqual(result["entry_status"], "NO_ENTRY_ZONE")
-        self.assertNotIn("m1_demand_low", result)
+        self.assertEqual(
+            result["m1_demand_low"],
+            result["timeframes"]["m1"]["demand_low"],
+        )
 
     def test_six_timeframe_route_allows_h1_direction_when_optional_h4_disagrees(self):
         candle = self.payload["h1_candles"]

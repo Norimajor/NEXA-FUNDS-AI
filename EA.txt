@@ -735,10 +735,15 @@ void RemoveMLContextZones() {
     string timeframes[6]={"H4","H1","M30","M15","M5","M1"};
     for(int i=0;i<ArraySize(timeframes);i++) {
         string key="TF_"+timeframes[i]+"_";
+        string structural_key="STRUCT_"+timeframes[i]+"_";
         ObjectDelete(0,ml_poi_prefix+key+"DEMAND_ZONE");
         ObjectDelete(0,ml_poi_prefix+key+"DEMAND_LABEL");
         ObjectDelete(0,ml_poi_prefix+key+"SUPPLY_ZONE");
         ObjectDelete(0,ml_poi_prefix+key+"SUPPLY_LABEL");
+        ObjectDelete(0,ml_poi_prefix+structural_key+"DEMAND_ZONE");
+        ObjectDelete(0,ml_poi_prefix+structural_key+"DEMAND_LABEL");
+        ObjectDelete(0,ml_poi_prefix+structural_key+"SUPPLY_ZONE");
+        ObjectDelete(0,ml_poi_prefix+structural_key+"SUPPLY_LABEL");
     }
     ObjectDelete(0,ml_poi_prefix+"TF_H1_POI_ZONE");
     ObjectDelete(0,ml_poi_prefix+"TF_H1_POI_LABEL");
@@ -803,6 +808,23 @@ void DrawMLPointOfInterest() {
                 ml_tf_poi_low[poi_tf],ml_tf_poi_high[poi_tf],
                 ml_trend_direction=="BUY"?DashGreen():DashRed(),left,right);
         }
+    }
+    int structural_timeframes[2]={1,3};
+    for(int structural_index=0;structural_index<ArraySize(structural_timeframes);structural_index++) {
+        int structural_tf=structural_timeframes[structural_index];
+        string structural_name=timeframe_names[structural_tf];
+        if(ml_tf_demand_low[structural_tf]>0 &&
+           ml_tf_demand_high[structural_tf]>=ml_tf_demand_low[structural_tf])
+            DrawMLPriceZone("STRUCT_"+structural_name+"_DEMAND_",
+                "UNVALIDATED STRUCTURAL "+structural_name+" DEMAND",
+                ml_tf_demand_low[structural_tf],ml_tf_demand_high[structural_tf],
+                DashGreen(),left,right);
+        if(ml_tf_supply_low[structural_tf]>0 &&
+           ml_tf_supply_high[structural_tf]>=ml_tf_supply_low[structural_tf])
+            DrawMLPriceZone("STRUCT_"+structural_name+"_SUPPLY_",
+                "UNVALIDATED STRUCTURAL "+structural_name+" SUPPLY",
+                ml_tf_supply_low[structural_tf],ml_tf_supply_high[structural_tf],
+                DashRed(),left,right);
     }
     bool valid_scalp=h1_directional && ml_scalp_poi_direction==ml_trend_direction &&
         ml_scalp_poi_low>0 && ml_scalp_poi_high>=ml_scalp_poi_low;
@@ -1159,10 +1181,10 @@ void WriteMLRecord(string id,string event_type,string direction,string source,do
                    double bull,double bear,int confirmations,string failed,string result,double net_pl,double r_multiple,bool has_outcome) {
     if(!DataLoggingEnabled() || !AcquireDataFileLock("ml")) return;
     int h=OpenDataFile("ml"); if(h==INVALID_HANDLE) { ReleaseDataFileLock("ml"); return; }
-    if(FileSize(h)==0) FileWriteString(h,MLHeaderLine()+"\r\n");
+    if(FileSize(h)==0) FileWriteString(h,MLHeaderLine()+"\n");
     FileSeek(h,0,SEEK_END);
     string line=MLField(TimeToString(TimeCurrent(),TIME_DATE|TIME_SECONDS))+","+RunContext()+","+MLField(_Symbol)+","+EnumToString(_Period)+","+MLField(id)+","+MLField(event_type)+","+direction+","+MLField(source)+","+active_trading_mode+","+MLNumber(ml_prediction_confidence,2)+","+MLField(ml_prediction_model_version)+","+MLNumber(entry,_Digits)+","+MLNumber(sl,_Digits)+","+MLNumber(tp,_Digits)+","+MLNumber(lots,8)+","+MLField(failed)+","+(has_outcome?MLField(result):"NA")+","+(has_outcome?MLNumber(net_pl,2):"NA")+","+(has_outcome?MLNumber(r_multiple,4):"NA");
-    FileWriteString(h,line+"\r\n"); FileFlush(h); FileClose(h); ReleaseDataFileLock("ml");
+    FileWriteString(h,line+"\n"); FileFlush(h); FileClose(h); ReleaseDataFileLock("ml");
 }
 void WriteDecisionRecord(string id,string event_type,string direction,string source,double entry,double sl,double tp,double lots,double bull,double bear,string failed,int confirmations=0) {
     if(!DataLoggingEnabled()) return;
@@ -1436,8 +1458,8 @@ string BuildMLCandlePayload() {
         ",\"m1_candles\":"+m1+",\"operating_mode\":\""+OperatingModeText()+"\"}";
 }
 string MLHeaders() {
-    string headers="Content-Type: application/json\r\n";
-    if(StringLen(runtime_ml_api_key)>0) headers+="x-api-key: "+runtime_ml_api_key+"\r\n";
+    string headers="Content-Type: application/json\n";
+    if(StringLen(runtime_ml_api_key)>0) headers+="x-api-key: "+runtime_ml_api_key+"\n";
     return headers;
 }
 int FindMLJsonTopLevelValue(string body,string key) {
@@ -1539,7 +1561,7 @@ bool ValidateWebsiteLicense(string &status) {
     );
     char request[],response[];
     StringToCharArray(body,request,0,StringLen(body),CP_UTF8);
-    string headers="Content-Type: application/json\r\nAccept: application/json\r\n";
+    string headers="Content-Type: application/json\nAccept: application/json\n";
     string response_headers="";
     ResetLastError();
     int http_status=WebRequest(
@@ -1579,13 +1601,14 @@ bool IsGoldSymbol() {
     return StringFind(symbol,"XAUUSD")>=0 || StringFind(symbol,"GOLD")>=0;
 }
 bool IsAllowedMLExecutionSource(string source,string mode) {
-    // Forced sources are emitted only by the backend's explicit unvalidated override.
     if(mode=="SCALP")
         return source=="validated_ml_scalp_execution" ||
-            source=="forced_unvalidated_ml_scalp_execution";
+            source=="forced_unvalidated_ml_scalp_execution" ||
+            source=="unvalidated_structural_scalp_execution";
     if(mode=="SWING")
         return source=="validated_ml_swing_execution" ||
-            source=="forced_unvalidated_ml_swing_execution";
+            source=="forced_unvalidated_ml_swing_execution" ||
+            source=="unvalidated_structural_swing_execution";
     return false;
 }
 bool IsScalpMode() { return runtime_ml_enabled && active_trading_mode=="SCALP"; }
@@ -1833,12 +1856,12 @@ bool AcceptMLPrediction(string body) {
         selected_mode=server_setup_valid && ml_recommended_mode=="SWING"?"SWING":"WAIT";
         selected_signal=selected_mode=="SWING"?signal:"WAIT";
     } else if(runtime_operating_mode==NEXA_SCALP) {
-        selected_mode=IsGoldSymbol() && server_setup_valid && ml_recommended_mode=="SCALP"?"SCALP":"WAIT";
+        selected_mode=server_setup_valid && ml_recommended_mode=="SCALP"?"SCALP":"WAIT";
         selected_signal=selected_mode=="SCALP"?signal:"WAIT";
         if(selected_mode=="SCALP")
             signal_reason=signal=="BUY"?"ML_SIGNAL_BUY":(signal=="SELL"?"ML_SIGNAL_SELL":"ML_NO_DIRECTIONAL_SIGNAL");
         else
-            signal_reason=IsGoldSymbol()?"ML_SETUP_UNCONFIRMED":"ML_SCALP_REQUIRES_GOLD_SYMBOL";
+            signal_reason="ML_SETUP_UNCONFIRMED";
     } else {
         if(server_setup_valid) {
             selected_mode=ml_recommended_mode;
@@ -2330,7 +2353,6 @@ bool ShouldLookForNewTrades() {
         return false;
     }
     if(IsScalpMode()) {
-        if(!IsGoldSymbol()) return false;
         if(!GridAddIsDue(ml_prediction_signal)) return false;
     }
     return true;
@@ -2366,7 +2388,7 @@ bool SelectTouchedMLExecutionZone() {
     if((side!="BUY" && side!="SELL") || ml_trend_direction!=side) return false;
     double executable_price=side=="BUY"?SymbolInfoDouble(_Symbol,SYMBOL_ASK):
         SymbolInfoDouble(_Symbol,SYMBOL_BID);
-    bool scalp_allowed=runtime_operating_mode!=NEXA_SWING && IsGoldSymbol() &&
+    bool scalp_allowed=runtime_operating_mode!=NEXA_SWING &&
         MLTimeframesAlignedForMode(side,"SCALP") &&
         ml_scalp_poi_direction==side && ml_scalp_poi_low>0 &&
         ml_scalp_poi_high>=ml_scalp_poi_low &&
@@ -2489,7 +2511,6 @@ string ModeReadinessText() {
         if(CountEAOpenPositions()>=runtime_max_positions) return "PENDING  |  swing position limit reached";
         return "READY  |  H1+M15 aligned "+ml_planned_direction+"; ATR exits set";
     }
-    if(!IsGoldSymbol()) return "PENDING  |  scalp is restricted to XAUUSD";
     if(CountEAOpenPositions()>=runtime_scalp_max_positions) return "PENDING  |  scalp position limit reached";
     if(!GridAddIsDue(ml_prediction_signal))
         return StringFormat("PENDING  |  waiting for %s ML add interval %.2f",
@@ -2545,8 +2566,9 @@ void ExecuteHighProbabilityTrade(ENUM_ORDER_TYPE trade_type,int signal_strength,
     }
     double entry_price=trade_type==ORDER_TYPE_BUY?SymbolInfoDouble(_Symbol,SYMBOL_ASK):SymbolInfoDouble(_Symbol,SYMBOL_BID),stop_loss=0,take_profit=0;
     if(!MLProtectionValid(trade_type,entry_price)) { Print("[NEXA][BLOCK] ATR protection unavailable (ATR=",DoubleToString(CurrentATR(),_Digits),", ML multipliers missing or below broker stop level)"); return; }
-    if(StringFind(ml_entry_zone_source,"forced_unvalidated_ml_")==0)
-        Print("[NEXA][WARNING] Executing forced-unvalidated ML plan; validation_status remains rejected | source=",
+    if(StringFind(ml_entry_zone_source,"forced_unvalidated_ml_")==0 ||
+       StringFind(ml_entry_zone_source,"unvalidated_structural_")==0)
+        Print("[NEXA][WARNING] Executing unvalidated plan; source is not backed by a passing execution-model validation | source=",
             ml_entry_zone_source," version=",ml_prediction_model_version);
     CalculateStopLossAndTakeProfit(trade_type,entry_price,stop_loss,take_profit);
     double lot_size=CalculateLotSize(entry_price,stop_loss);
@@ -3008,7 +3030,7 @@ void SyncDashboardStateWithServer() {
     char post_data[], result[];
     StringToCharArray(json,post_data,0,StringLen(json),CP_UTF8);
     string result_headers="";
-    string headers="Content-Type: application/json\r\nAccept: application/json\r\n";
+    string headers="Content-Type: application/json\nAccept: application/json\n";
     WebRequest("POST",url,headers,1000,post_data,result,result_headers);
 }
 
