@@ -23,7 +23,7 @@ class TradingEngine:
     def analyze(self, df, account_balance=0, use_structure_filters=True, trend_predictor: object | None = None):
         channels=self.channel_detector.detect(df); channel=channels[0] if channels else None
         zones=self.sd_detector.detect(df); structure=self.structure_analyzer.analyze(df)
-        features=self.feature_engine.build(df,channel,zones,structure)
+        features=self.feature_engine.build(df,structure)
         trend_model = trend_predictor if trend_predictor is not None else self.predictor
         trend_prediction = (
             trend_model.predict_trend(features)
