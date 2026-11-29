@@ -1,4 +1,6 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import joblib
@@ -64,10 +66,8 @@ class MultiClassModelPipelineTests(unittest.TestCase):
         builder = DatasetBuilder(horizon=6, stop_atr=1.0, target_atr=1.5)
         feature_values = {name: 0.0 for name in FEATURE_NAMES}
         with (
-            patch.object(builder.channels, 'detect', return_value=[]),
-            patch.object(builder.zones, 'detect', return_value=[]),
-            patch.object(builder.structure, 'analyze', return_value={'structure': 'NEUTRAL'}),
-            patch.object(builder.features, 'build', return_value=feature_values),
+            patch.object(builder.structure, 'analyze_arrays', return_value={'structure': 'NEUTRAL'}),
+            patch.object(builder.features, 'build_from_arrays', return_value=feature_values),
         ):
             dataset = builder.build(self._make_candles(420))
         self.assertGreater(len(dataset), 0)
@@ -117,16 +117,452 @@ class MultiClassModelPipelineTests(unittest.TestCase):
         })
         feature_values = {name: 0.0 for name in FEATURE_NAMES}
         with (
-            patch.object(builder.channels, 'detect', return_value=[]),
-            patch.object(builder.zones, 'detect', return_value=[]),
-            patch.object(builder.structure, 'analyze', return_value={'structure': 'NEUTRAL'}),
-            patch.object(builder.features, 'build', return_value=feature_values),
+            patch.object(builder.structure, 'analyze_arrays', return_value={'structure': 'NEUTRAL'}),
+            patch.object(builder.features, 'build_from_arrays', return_value=feature_values),
         ):
             dataset = builder.build(candles, sample_stride=10)
 
         expected_timestamps = pd.to_datetime(timestamps[250:297:10], utc=True)
         self.assertEqual(dataset['timestamp'].tolist(), list(expected_timestamps))
         self.assertTrue(dataset['market_trend'].isna().all())
+
+    def test_execution_reversal_only_targets_no_trade_outside_reversal_setups(self):
+        from core.feature_engine import FEATURE_NAMES
+
+        builder = DatasetBuilder(
+            horizon=3,
+            include_execution_targets=True,
+            execution_reversal_only=True,
+        )
+        feature_values = {name: 0.0 for name in FEATURE_NAMES}
+        setup_labels = iter([
+            (0, "reversal_buy", "BUY"),
+            (8, "no_edge", "NONE"),
+            (2, "continuation_buy", "BUY"),
+            (1, "reversal_sell", "SELL"),
+        ])
+
+        def capture_label_direction(_future, _mode, _cost, *, allowed_direction):
+            return {
+                "action": allowed_direction if allowed_direction != "NONE" else "NO_TRADE",
+                "entry_offset_atr": 0.0,
+                "zone_width_atr": 0.0,
+                "stop_atr": 0.0,
+                "target_atr": 0.0,
+                "oracle_net_atr": 0.0,
+            }
+
+        with (
+            patch.object(builder.structure, "analyze_arrays", return_value={"structure": "NEUTRAL"}),
+            patch.object(builder.features, "build_from_arrays", return_value=feature_values),
+            patch.object(builder, "_label_from_context", side_effect=lambda _context: next(setup_labels)),
+            patch("ml.dataset_builder.label_execution_plan", side_effect=capture_label_direction) as label_plan,
+        ):
+            dataset = builder.build(self._make_candles(257))
+
+        self.assertEqual(
+            [call.kwargs["allowed_direction"] for call in label_plan.call_args_list],
+            ["BUY", "BUY", "NONE", "NONE", "NONE", "NONE", "SELL", "SELL"],
+        )
+        self.assertEqual(dataset["scalp_action"].tolist(), [
+            "BUY", "NO_TRADE", "NO_TRADE", "SELL",
+        ])
+        self.assertEqual(dataset["swing_action"].tolist(), [
+            "BUY", "NO_TRADE", "NO_TRADE", "SELL",
+        ])
+
+    def test_execution_dataset_can_skip_unrequested_mode_without_changing_labels(self):
+        from core.feature_engine import FEATURE_NAMES
+
+        prepared = DatasetBuilder(
+            horizon=3,
+            include_execution_targets=True,
+            execution_reversal_only=True,
+        ).processor.prepare(self._make_candles(270))
+        shared_patches = (
+            patch(
+                "ml.dataset_builder.MarketStructureAnalyzer.analyze_arrays",
+                return_value={"structure": "NEUTRAL"},
+            ),
+            patch(
+                "ml.dataset_builder.FeatureEngine.build_from_arrays",
+                return_value={name: 0.0 for name in FEATURE_NAMES},
+            ),
+        )
+        with shared_patches[0], shared_patches[1]:
+            all_modes = DatasetBuilder(
+                horizon=3,
+                include_execution_targets=True,
+                execution_reversal_only=True,
+            ).build(prepared)
+        with (
+            patch(
+                "ml.dataset_builder.MarketStructureAnalyzer.analyze_arrays",
+                return_value={"structure": "NEUTRAL"},
+            ),
+            patch(
+                "ml.dataset_builder.FeatureEngine.build_from_arrays",
+                return_value={name: 0.0 for name in FEATURE_NAMES},
+            ),
+        ):
+            scalp_only = DatasetBuilder(
+                horizon=3,
+                include_execution_targets=True,
+                execution_reversal_only=True,
+                execution_modes=("SCALP",),
+            ).build(prepared)
+
+        self.assertEqual(all_modes["scalp_action"].tolist(), scalp_only["scalp_action"].tolist())
+        self.assertEqual(
+            all_modes["scalp_entry_offset_atr"].tolist(),
+            scalp_only["scalp_entry_offset_atr"].tolist(),
+        )
+        self.assertNotIn("swing_action", scalp_only.columns)
+
+    def test_execution_plan_can_be_restricted_to_reversal_direction(self):
+        from ml.execution_levels import label_execution_plan
+
+        future = np.tile([0.0, 1.6, -0.6, 1.2], (12, 1))
+        buy_plan = label_execution_plan(
+            future, "SCALP", cost_atr=0.0, allowed_direction="BUY"
+        )
+        no_trade = label_execution_plan(
+            future, "SCALP", cost_atr=0.0, allowed_direction="NONE"
+        )
+
+        self.assertEqual(buy_plan["action"], "BUY")
+        self.assertEqual(no_trade["action"], "NO_TRADE")
+
+    def test_vectorized_execution_simulation_matches_original_bar_loop(self):
+        from ml.execution_levels import _simulate_plan
+
+        rng = np.random.default_rng(20261129)
+        for _ in range(100):
+            future = np.empty((12, 4), dtype=float)
+            future[:, 0] = rng.normal(0.0, 0.4, size=12)
+            future[:, 3] = future[:, 0] + rng.normal(0.0, 0.4, size=12)
+            spans = rng.uniform(0.05, 0.8, size=12)
+            future[:, 1] = np.maximum(future[:, 0], future[:, 3]) + spans
+            future[:, 2] = np.minimum(future[:, 0], future[:, 3]) - spans
+            direction = "BUY" if rng.random() < 0.5 else "SELL"
+            offset = float(rng.choice([-0.5, -0.25, 0.0, 0.25, 0.5]))
+            width = float(rng.choice([0.08, 0.16]))
+            stop = float(rng.choice([0.35, 0.5, 0.75]))
+            target = float(rng.choice([0.75, 1.0, 1.5, 2.0]))
+            cost = 0.05
+
+            half_width = width / 2.0
+            zone_low = offset - half_width
+            zone_high = offset + half_width
+            entry = zone_high if direction == "BUY" else zone_low
+            stop_price = entry - stop if direction == "BUY" else entry + stop
+            target_price = entry + target if direction == "BUY" else entry - target
+            filled = False
+            reference = (0.0, False)
+            for _, high, low, close in future:
+                if not filled:
+                    if low <= zone_high and high >= zone_low:
+                        filled = True
+                    else:
+                        continue
+                stop_hit = low <= stop_price if direction == "BUY" else high >= stop_price
+                target_hit = high >= target_price if direction == "BUY" else low <= target_price
+                if stop_hit:
+                    reference = (-stop - cost, True)
+                    break
+                if target_hit:
+                    reference = (target - cost, True)
+                    break
+            if filled and not reference[1]:
+                final_close = float(future[-1, 3])
+                gross = final_close - entry if direction == "BUY" else entry - final_close
+                reference = (gross - cost, True)
+
+            optimized = _simulate_plan(
+                future, direction, offset, width, stop, target, cost
+            )
+            self.assertEqual(optimized[1], reference[1])
+            self.assertAlmostEqual(optimized[0], reference[0])
+
+    def test_batched_execution_labels_match_per_plan_reference(self):
+        from ml.execution_levels import (
+            MODE_LIMITS,
+            NO_TRADE,
+            _simulate_plan,
+            label_execution_plan,
+        )
+
+        rng = np.random.default_rng(20261130)
+        for mode in ("SCALP", "SWING"):
+            for allowed_direction in ("BUY", "SELL", None):
+                future = np.empty((12, 4), dtype=float)
+                future[:, 0] = rng.normal(0.0, 0.4, size=12)
+                future[:, 3] = future[:, 0] + rng.normal(0.0, 0.4, size=12)
+                spans = rng.uniform(0.05, 0.8, size=12)
+                future[:, 1] = np.maximum(future[:, 0], future[:, 3]) + spans
+                future[:, 2] = np.minimum(future[:, 0], future[:, 3]) - spans
+
+                entry_offsets = (-0.5, -0.25, 0.0) if mode == "SCALP" else (-0.75, -0.375, 0.0)
+                widths = (0.08, 0.16)
+                stops = (0.35, 0.5, 0.75) if mode == "SCALP" else (0.5, 0.75, 1.0)
+                targets = (0.75, 1.0, 1.25, 1.5, 2.0) if mode == "SCALP" else (1.0, 1.5, 2.0, 2.5, 3.0)
+                directions = (allowed_direction,) if allowed_direction else ("BUY", "SELL")
+                candidates = []
+                filled_count = positive_count = negative_count = cost_count = 0
+                for direction in directions:
+                    offsets = entry_offsets if direction == "BUY" else tuple(-value for value in entry_offsets)
+                    for offset in offsets:
+                        for width in widths:
+                            for stop in stops:
+                                if stop > MODE_LIMITS[mode]["max_stop_atr"]:
+                                    continue
+                                for target in targets:
+                                    if target < stop * MODE_LIMITS[mode]["min_reward_risk"]:
+                                        continue
+                                    net, filled = _simulate_plan(
+                                        future, direction, offset, width, stop, target, 0.05
+                                    )
+                                    if not filled:
+                                        continue
+                                    filled_count += 1
+                                    if net <= 0:
+                                        if net + 0.05 > 0:
+                                            cost_count += 1
+                                        else:
+                                            negative_count += 1
+                                        continue
+                                    positive_count += 1
+                                    candidates.append(
+                                        (net, direction, offset, width, stop, target)
+                                    )
+
+                actual = label_execution_plan(
+                    future, mode, 0.05, allowed_direction=allowed_direction
+                )
+                self.assertEqual(actual["filled_plan_count"], filled_count)
+                self.assertEqual(actual["positive_plan_count"], positive_count)
+                self.assertEqual(actual["negative_plan_count"], negative_count)
+                self.assertEqual(actual["cost_rejected_plan_count"], cost_count)
+                if candidates:
+                    best = max(candidates, key=lambda candidate: candidate[0])
+                    self.assertEqual(actual["action"], best[1])
+                    self.assertEqual(actual["entry_offset_atr"], best[2])
+                    self.assertEqual(actual["zone_width_atr"], best[3])
+                    self.assertEqual(actual["stop_atr"], best[4])
+                    self.assertEqual(actual["target_atr"], best[5])
+                    self.assertAlmostEqual(actual["oracle_net_atr"], best[0])
+                    self.assertEqual(actual["outcome"], "positive_after_cost")
+                else:
+                    self.assertEqual(actual["action"], NO_TRADE)
+
+    def test_execution_outcome_diagnostics_distinguish_cost_and_missing_fill(self):
+        from ml.execution_levels import label_execution_plan
+
+        future = np.tile([0.0, 0.2, -0.5, 0.0], (12, 1))
+        cost_rejected = label_execution_plan(
+            future, "SCALP", cost_atr=0.5, allowed_direction="BUY"
+        )
+        negative = future.copy()
+        negative[:, 3] = -1.0
+        negative_result = label_execution_plan(
+            negative, "SCALP", cost_atr=0.0, allowed_direction="BUY"
+        )
+        no_fill = label_execution_plan(
+            np.tile([10.0, 10.1, 9.9, 10.0], (12, 1)),
+            "SCALP",
+            cost_atr=0.05,
+            allowed_direction="BUY",
+        )
+
+        self.assertEqual(cost_rejected["outcome"], "cost_rejected")
+        self.assertGreater(cost_rejected["cost_rejected_plan_count"], 0)
+        self.assertEqual(negative_result["outcome"], "negative_after_cost")
+        self.assertGreater(negative_result["negative_plan_count"], 0)
+        self.assertEqual(no_fill["outcome"], "no_future_fill")
+        self.assertEqual(no_fill["filled_plan_count"], 0)
+
+    def test_optimized_future_labels_match_original_candle_loops(self):
+        rng = np.random.default_rng(42)
+        builder = DatasetBuilder(horizon=12)
+
+        def reference_adverse(future, entry, atr, direction):
+            target_distance = builder.grid_target_distance or builder.target_atr * atr
+            target = entry + target_distance if direction == "BUY" else entry - target_distance
+            adverse_distance = 0.0
+            for candle in future.itertuples():
+                if direction == "BUY":
+                    adverse_distance = max(adverse_distance, entry - float(candle.low))
+                    target_reached = float(candle.high) >= target
+                else:
+                    adverse_distance = max(adverse_distance, float(candle.high) - entry)
+                    target_reached = float(candle.low) <= target
+                if target_reached:
+                    break
+            return float(np.clip(adverse_distance / atr, 0.1, 5.0))
+
+        def reference_barrier(highs, lows, entry, atr, direction, stop_atr, target_atr):
+            target = entry + target_atr * atr if direction == "BUY" else entry - target_atr * atr
+            stop = entry - stop_atr * atr if direction == "BUY" else entry + stop_atr * atr
+            for high, low in zip(highs, lows):
+                target_hit = high >= target if direction == "BUY" else low <= target
+                stop_hit = low <= stop if direction == "BUY" else high >= stop
+                if target_hit and stop_hit:
+                    return "ambiguous"
+                if target_hit:
+                    return "target"
+                if stop_hit:
+                    return "stop"
+            return "none"
+
+        for _ in range(40):
+            lows = rng.normal(100.0, 0.8, size=12)
+            highs = lows + rng.uniform(0.05, 1.2, size=12)
+            closes = rng.uniform(lows, highs)
+            future = pd.DataFrame({"high": highs, "low": lows, "close": closes})
+            entry = 100.0
+            atr = 0.8
+            for direction in ("BUY", "SELL"):
+                self.assertEqual(
+                    builder._adverse_excursion_atr(future, entry, atr, direction),
+                    reference_adverse(future, entry, atr, direction),
+                )
+                self.assertEqual(
+                    builder._first_barrier_arrays(
+                        highs, lows, entry, atr, direction, 1.0, 1.5
+                    ),
+                    reference_barrier(
+                        highs, lows, entry, atr, direction, 1.0, 1.5
+                    ),
+                )
+
+    def test_execution_dataset_labels_match_reference_pandas_pipeline(self):
+        from core.trend_engine import training_trend_bias
+        from ml.execution_levels import label_execution_plan
+
+        builder = DatasetBuilder(
+            horizon=6,
+            include_execution_targets=True,
+            execution_cost_atr=0.05,
+            execution_reversal_only=True,
+        )
+        prepared = builder.processor.prepare(self._make_candles(330))
+        optimized = builder.build(prepared)
+
+        def reference_barrier(future, entry, atr, direction):
+            target = (
+                entry + builder.target_atr * atr
+                if direction == "BUY"
+                else entry - builder.target_atr * atr
+            )
+            stop = (
+                entry - builder.stop_atr * atr
+                if direction == "BUY"
+                else entry + builder.stop_atr * atr
+            )
+            for candle in future.itertuples():
+                target_hit = (
+                    candle.high >= target
+                    if direction == "BUY"
+                    else candle.low <= target
+                )
+                stop_hit = (
+                    candle.low <= stop
+                    if direction == "BUY"
+                    else candle.high >= stop
+                )
+                if target_hit and stop_hit:
+                    return "ambiguous"
+                if target_hit:
+                    return "target"
+                if stop_hit:
+                    return "stop"
+            return "none"
+
+        def reference_adverse(future, entry, atr, direction):
+            target = entry + builder.target_atr * atr if direction == "BUY" else entry - builder.target_atr * atr
+            adverse = 0.0
+            for candle in future.itertuples():
+                if direction == "BUY":
+                    adverse = max(adverse, entry - candle.low)
+                    reached = candle.high >= target
+                else:
+                    adverse = max(adverse, candle.high - entry)
+                    reached = candle.low <= target
+                if reached:
+                    break
+            return float(np.clip(adverse / atr, 0.1, 5.0))
+
+        for row_offset, index in enumerate(range(250, len(prepared) - builder.horizon)):
+            hist = prepared.iloc[: index + 1]
+            future = prepared.iloc[index + 1 : index + 1 + builder.horizon]
+            atr = float(hist.iloc[-1]["atr_14"])
+            entry = float(hist.iloc[-1]["close"])
+            ref_high = hist["high"].iloc[-builder.horizon :].max()
+            ref_low = hist["low"].iloc[-builder.horizon :].min()
+            trend_bias, _ = training_trend_bias(hist["close"], atr)
+            high_max = float(future["high"].max())
+            low_min = float(future["low"].min())
+            future_return = float((future["close"].iloc[-1] - entry) / max(atr, 1e-8))
+            buy_barrier = reference_barrier(future, entry, atr, "BUY")
+            sell_barrier = reference_barrier(future, entry, atr, "SELL")
+            context = {
+                "buy_barrier": buy_barrier,
+                "sell_barrier": sell_barrier,
+                "reversal_up": bool(trend_bias < 0 and buy_barrier == "target"),
+                "reversal_down": bool(trend_bias > 0 and sell_barrier == "target"),
+                "continuation_up": bool(trend_bias > 0 and buy_barrier == "target"),
+                "continuation_down": bool(trend_bias < 0 and sell_barrier == "target"),
+                "breakout_up": bool(
+                    high_max >= ref_high + builder.stop_atr * atr
+                    and future_return > builder.stop_atr
+                ),
+                "breakout_down": bool(
+                    low_min <= ref_low - builder.stop_atr * atr
+                    and future_return < -builder.stop_atr
+                ),
+                "failed_up": bool(
+                    high_max >= ref_high + builder.stop_atr * atr
+                    and future["close"].iloc[-1]
+                    < ref_high + 0.25 * max(atr, 1e-8)
+                ),
+                "failed_down": bool(
+                    low_min <= ref_low - builder.stop_atr * atr
+                    and future["close"].iloc[-1]
+                    > ref_low - 0.25 * max(atr, 1e-8)
+                ),
+            }
+            label, label_name, direction = builder._label_from_context(context)
+            actual = optimized.iloc[row_offset]
+            self.assertEqual(int(actual["label"]), label)
+            self.assertEqual(actual["label_name"], label_name)
+            self.assertEqual(actual["direction"], direction)
+            allowed_direction = (
+                direction if label_name.startswith("reversal_") else "NONE"
+            )
+            future_atr = (
+                future[["open", "high", "low", "close"]].to_numpy(dtype=float)
+                - entry
+            ) / max(atr, 1e-8)
+            for mode in ("SCALP", "SWING"):
+                plan = label_execution_plan(
+                    future_atr,
+                    mode,
+                    builder.execution_cost_atr,
+                    allowed_direction=allowed_direction,
+                )
+                for key, expected in plan.items():
+                    actual_value = actual[f"{mode.lower()}_{key}"]
+                    if isinstance(expected, (float, int)):
+                        self.assertAlmostEqual(float(actual_value), float(expected))
+                    else:
+                        self.assertEqual(actual_value, expected)
+            for direction_name in ("BUY", "SELL"):
+                self.assertEqual(
+                    reference_adverse(future, entry, atr, direction_name),
+                    builder._adverse_excursion_atr(
+                        future, entry, atr, direction_name
+                    ),
+                )
 
     def test_grid_interval_labels_measure_adverse_move_until_target(self):
         builder = DatasetBuilder(horizon=2, target_atr=1.5, grid_target_distance=1.5)
@@ -151,11 +587,8 @@ class MultiClassModelPipelineTests(unittest.TestCase):
         actual = builder.build(prepared)
 
         hist = prepared.iloc[:251].copy()
-        channel = builder.channels.detect(hist)
-        channel = channel[0] if channel else None
-        zones = builder.zones.detect(hist)
         structure = builder.structure.analyze(hist)
-        expected_features = builder.features.build(hist, channel, zones, structure)
+        expected_features = builder.features.build(hist, structure)
         expected_context = builder._future_context(
             hist,
             prepared.iloc[251:257],
@@ -249,7 +682,7 @@ class MultiClassModelPipelineTests(unittest.TestCase):
             "swing_low_price": [np.nan, 98.0, np.nan, np.nan, 98.2],
         })
 
-        features = FeatureEngine().build(frame, None, [], {"structure": "NEUTRAL"})
+        features = FeatureEngine().build(frame, {"structure": "NEUTRAL"})
 
         self.assertEqual(set(FEATURE_NAMES) - set(features), set())
         self.assertAlmostEqual(features["double_top_similarity_atr"], 0.1)
@@ -258,13 +691,15 @@ class MultiClassModelPipelineTests(unittest.TestCase):
         self.assertEqual(features["bullish_rejection"], 1.0)
 
     def test_training_feature_set_includes_pivot_patterns(self):
-        from core.feature_engine import TRAINING_FEATURE_NAMES
+        from core.feature_engine import FEATURE_NAMES, TRAINING_FEATURE_NAMES
 
         self.assertIn("double_top_similarity_atr", TRAINING_FEATURE_NAMES)
         self.assertIn("double_bottom_similarity_atr", TRAINING_FEATURE_NAMES)
         self.assertIn("sweep_high", TRAINING_FEATURE_NAMES)
         self.assertIn("sweep_low", TRAINING_FEATURE_NAMES)
         self.assertNotIn("channel_score", TRAINING_FEATURE_NAMES)
+        self.assertNotIn("demand_distance_atr", TRAINING_FEATURE_NAMES)
+        self.assertEqual(FEATURE_NAMES, TRAINING_FEATURE_NAMES)
 
     def test_predictor_aggregates_multiclass_model_output(self):
         predictor = ModelPredictor.__new__(ModelPredictor)
@@ -353,6 +788,10 @@ class MultiClassModelPipelineTests(unittest.TestCase):
         self.assertEqual(result["trend_direction"], "SELL")
         self.assertEqual(result["trend_strength"], 0.91)
         self.assertEqual(result["trend_model_version"], "trend_test")
+        self.assertEqual(result["channels"], [])
+        self.assertEqual(result["supply_demand_zones"], [])
+        self.assertNotIn("channel_score", result["features"])
+        self.assertNotIn("demand_distance_atr", result["features"])
 
     def test_market_trend_training_label_uses_trailing_price_path(self):
         from core.trend_engine import training_market_trend
@@ -523,6 +962,25 @@ class MultiClassModelPipelineTests(unittest.TestCase):
 
         self.assertEqual(result["direction"], "BUY")
 
+    def test_missing_execution_model_returns_not_configured_diagnostic(self):
+        predictor = ModelPredictor(
+            "models/__does_not_exist__.joblib",
+            threshold=0.62,
+        )
+        predictor.execution_paths = {}
+        predictor.execution_bundles = {}
+        predictor.execution_load_status = {
+            "SCALP": {
+                "status": "EXECUTION_MODEL_NOT_CONFIGURED",
+                "path": None,
+            }
+        }
+        result = predictor.predict_execution_plan(
+            {"feature": 1.0}, "SCALP", reference_price=100.0, atr=1.0
+        )
+        self.assertFalse(result["tradable"])
+        self.assertEqual(result["reason"], "EXECUTION_MODEL_NOT_CONFIGURED")
+
     def test_predictor_marks_execution_zone_as_validated_ml_poi(self):
         from ml.execution_levels import EXECUTION_LEVEL_SCHEMA
 
@@ -562,6 +1020,146 @@ class MultiClassModelPipelineTests(unittest.TestCase):
         self.assertEqual(result["entry_zone_source"], "validated_ml_scalp_execution")
         self.assertAlmostEqual(result["entry_zone_low"], 99.65)
         self.assertAlmostEqual(result["entry_zone_high"], 99.85)
+
+    def test_rejected_execution_candidate_requires_explicit_forced_override(self):
+        from ml.execution_levels import EXECUTION_LEVEL_SCHEMA
+
+        class ExecutionActionModel:
+            classes_ = np.array(["NO_TRADE", "BUY", "SELL"])
+
+            def predict_proba(self, X):
+                return np.array([[0.1, 0.8, 0.1]], dtype=float)
+
+        bundle = {
+            "schema_version": EXECUTION_LEVEL_SCHEMA,
+            "mode": "SCALP",
+            "validation_status": "rejected",
+            "deployment_override": {"forced_unvalidated": True},
+            "feature_names": ["feature"],
+            "classifier": ExecutionActionModel(),
+            "classes": ["NO_TRADE", "BUY", "SELL"],
+            "minimum_confidence": 0.65,
+            "version": "rejected_scalp_override_test",
+            "metrics": {"validation_rejections": ["negative holdout return"]},
+            "side_models": {
+                "BUY": {
+                    "entry_offset_atr": ConstantIntervalModel(-0.25),
+                    "zone_width_atr": ConstantIntervalModel(0.08),
+                    "stop_atr": ConstantIntervalModel(0.35),
+                    "target_atr": ConstantIntervalModel(2.0),
+                },
+            },
+        }
+
+        with TemporaryDirectory() as temp_dir:
+            artifact = Path(temp_dir) / "rejected.joblib"
+            artifact.write_bytes(b"test artifact")
+
+            blocked = ModelPredictor.__new__(ModelPredictor)
+            blocked.path = Path(temp_dir) / "missing.joblib"
+            blocked.interval_path = None
+            blocked.trend_path = None
+            blocked.execution_paths = {"SCALP": artifact}
+            blocked.allow_unvalidated_execution_models = False
+            blocked.execution_bundles = {}
+            blocked.execution_load_status = {}
+            with patch("ml.predictor.joblib.load", return_value=bundle):
+                blocked._load()
+            rejected_result = blocked.predict_execution_plan(
+                {"feature": 1.0}, "SCALP", reference_price=100.0, atr=1.0
+            )
+            self.assertFalse(rejected_result["tradable"])
+            self.assertEqual(
+                rejected_result["reason"], "EXECUTION_MODEL_VALIDATION_FAILED"
+            )
+
+            forced = ModelPredictor.__new__(ModelPredictor)
+            forced.path = Path(temp_dir) / "missing.joblib"
+            forced.interval_path = None
+            forced.trend_path = None
+            forced.execution_paths = {"SCALP": artifact}
+            forced.allow_unvalidated_execution_models = True
+            forced.execution_bundles = {}
+            forced.execution_load_status = {}
+            with patch("ml.predictor.joblib.load", return_value=bundle):
+                forced._load()
+            result = forced.predict_execution_plan(
+                {"feature": 1.0}, "SCALP", reference_price=100.0, atr=1.0
+            )
+
+        self.assertTrue(result["tradable"])
+        self.assertEqual(result["reason"], "FORCED_UNVALIDATED_ML_PLAN")
+        self.assertEqual(result["validation_status"], "rejected")
+        self.assertTrue(result["forced_unvalidated_override"])
+        self.assertEqual(
+            result["entry_zone_source"],
+            "forced_unvalidated_ml_scalp_execution",
+        )
+        self.assertEqual(
+            forced.execution_load_status["SCALP"]["status"],
+            "FORCED_UNVALIDATED",
+        )
+
+    def test_rejected_swing_candidate_loads_only_with_explicit_override(self):
+        from ml.execution_levels import EXECUTION_LEVEL_SCHEMA
+
+        class ExecutionActionModel:
+            classes_ = np.array(["NO_TRADE", "BUY", "SELL"])
+
+            def predict_proba(self, X):
+                return np.array([[0.1, 0.8, 0.1]], dtype=float)
+
+        bundle = {
+            "schema_version": EXECUTION_LEVEL_SCHEMA,
+            "mode": "SWING",
+            "validation_status": "rejected",
+            "deployment_override": {"forced_unvalidated": True},
+            "feature_names": ["feature"],
+            "classifier": ExecutionActionModel(),
+            "classes": ["NO_TRADE", "BUY", "SELL"],
+            "minimum_confidence": 0.65,
+            "version": "rejected_swing_override_test",
+            "metrics": {"validation_rejections": ["negative holdout return"]},
+            "side_models": {
+                "BUY": {
+                    "entry_offset_atr": ConstantIntervalModel(-0.25),
+                    "zone_width_atr": ConstantIntervalModel(0.08),
+                    "stop_atr": ConstantIntervalModel(0.35),
+                    "target_atr": ConstantIntervalModel(2.0),
+                },
+            },
+        }
+
+        with TemporaryDirectory() as temp_dir:
+            artifact = Path(temp_dir) / "rejected_swing.joblib"
+            artifact.write_bytes(b"test artifact")
+            predictor = ModelPredictor.__new__(ModelPredictor)
+            predictor.path = Path(temp_dir) / "missing.joblib"
+            predictor.interval_path = None
+            predictor.trend_path = None
+            predictor.execution_paths = {"SWING": artifact}
+            predictor.allow_unvalidated_execution_models = True
+            predictor.execution_bundles = {}
+            predictor.execution_load_status = {}
+            with patch("ml.predictor.joblib.load", return_value=bundle):
+                predictor._load()
+            result = predictor.predict_execution_plan(
+                {"feature": 1.0}, "SWING", reference_price=100.0, atr=1.0
+            )
+
+        self.assertTrue(result["tradable"])
+        self.assertEqual(result["mode"], "SWING")
+        self.assertEqual(result["reason"], "FORCED_UNVALIDATED_ML_PLAN")
+        self.assertEqual(result["validation_status"], "rejected")
+        self.assertTrue(result["forced_unvalidated_override"])
+        self.assertEqual(
+            result["entry_zone_source"],
+            "forced_unvalidated_ml_swing_execution",
+        )
+        self.assertEqual(
+            predictor.execution_load_status["SWING"]["status"],
+            "FORCED_UNVALIDATED",
+        )
 
     def test_predictor_returns_direction_specific_interval_estimates(self):
         predictor = ModelPredictor.__new__(ModelPredictor)

@@ -1,4 +1,5 @@
 from collections.abc import Mapping
+import os
 from pathlib import Path
 
 import joblib
@@ -16,6 +17,7 @@ class ModelPredictor:
         interval_path=None,
         trend_path=None,
         execution_paths=None,
+        allow_unvalidated_execution_models=None,
     ):
         self.path = Path(path)
         self.interval_path = Path(interval_path) if interval_path else None
@@ -24,7 +26,17 @@ class ModelPredictor:
         self.execution_paths = {
             mode: Path(path) for mode, path in (execution_paths or {}).items() if path
         }
+        configured_override = (
+            os.getenv("NEXA_ALLOW_UNVALIDATED_EXECUTION_MODELS", "").strip().casefold()
+            in {"1", "true", "yes"}
+        )
+        self.allow_unvalidated_execution_models = (
+            configured_override
+            if allow_unvalidated_execution_models is None
+            else bool(allow_unvalidated_execution_models)
+        )
         self.execution_bundles = {}
+        self.execution_load_status = {}
         self.bundle = None
         self.trend_bundle = None
         self._load()
@@ -41,11 +53,63 @@ class ModelPredictor:
                 )
         if self.trend_path and self.trend_path.exists():
             self.trend_bundle = joblib.load(self.trend_path)
-        self.execution_bundles = {
-            mode: joblib.load(path)
-            for mode, path in self.execution_paths.items()
-            if path.exists()
-        }
+        configured_modes = set(self.execution_paths)
+        for mode in ("SCALP", "SWING"):
+            if mode not in configured_modes:
+                self.execution_load_status[mode] = {
+                    "status": "EXECUTION_MODEL_NOT_CONFIGURED",
+                    "path": None,
+                }
+                continue
+            path = self.execution_paths[mode]
+            if not path.exists():
+                self.execution_load_status[mode] = {
+                    "status": "EXECUTION_MODEL_NOT_FOUND",
+                    "path": str(path),
+                }
+                continue
+            bundle = joblib.load(path)
+            validation_status = bundle.get("validation_status")
+            if bundle.get("schema_version") != EXECUTION_LEVEL_SCHEMA:
+                self.execution_load_status[mode] = {
+                    "status": "EXECUTION_MODEL_SCHEMA_MISMATCH",
+                    "path": str(path),
+                }
+            elif bundle.get("mode") != mode:
+                self.execution_load_status[mode] = {
+                    "status": "EXECUTION_MODEL_MODE_MISMATCH",
+                    "path": str(path),
+                }
+            elif validation_status != "passed" and not (
+                self.allow_unvalidated_execution_models
+                and bundle.get("deployment_override", {}).get("forced_unvalidated") is True
+            ):
+                self.execution_load_status[mode] = {
+                    "status": "EXECUTION_MODEL_VALIDATION_FAILED",
+                    "path": str(path),
+                    "validation_status": validation_status,
+                    "validation_rejections": bundle.get("metrics", {}).get(
+                        "validation_rejections", []
+                    ),
+                }
+            elif validation_status == "passed":
+                self.execution_bundles[mode] = bundle
+                self.execution_load_status[mode] = {
+                    "status": "LOADED",
+                    "path": str(path),
+                    "validation_status": "passed",
+                }
+            else:
+                self.execution_bundles[mode] = bundle
+                self.execution_load_status[mode] = {
+                    "status": "FORCED_UNVALIDATED",
+                    "path": str(path),
+                    "validation_status": validation_status,
+                    "forced_unvalidated_override": True,
+                    "validation_rejections": bundle.get("metrics", {}).get(
+                        "validation_rejections", []
+                    ),
+                }
 
     @property
     def ready(self):
@@ -55,6 +119,7 @@ class ModelPredictor:
         self.bundle = None
         self.trend_bundle = None
         self.execution_bundles = {}
+        self.execution_load_status = {}
         self._load()
 
     def predict_execution_plan(self, features, mode, reference_price, atr):
@@ -66,13 +131,34 @@ class ModelPredictor:
         }
         if mode not in MODE_LIMITS:
             raise ValueError(f'Unsupported execution mode: {mode}')
+        load_status = getattr(self, "execution_load_status", {}).get(mode)
+        forced_unvalidated = bool(
+            load_status
+            and load_status.get("status") == "FORCED_UNVALIDATED"
+            and getattr(self, "allow_unvalidated_execution_models", False)
+        )
+        if load_status and not forced_unvalidated:
+            unavailable_reason = load_status["status"]
+            return {
+                **unavailable,
+                "reason": unavailable_reason,
+                "model_path": load_status.get("path"),
+                "validation_status": load_status.get("validation_status", "unavailable"),
+                "validation_rejections": load_status.get("validation_rejections", []),
+            }
         bundle = self.execution_bundles.get(mode)
         if not bundle:
             return unavailable
         if (
             bundle.get('schema_version') != EXECUTION_LEVEL_SCHEMA
             or bundle.get('mode') != mode
-            or bundle.get('validation_status') != 'passed'
+            or (
+                bundle.get('validation_status') != 'passed'
+                and not (
+                    forced_unvalidated
+                    and bundle.get("deployment_override", {}).get("forced_unvalidated") is True
+                )
+            )
         ):
             return {**unavailable, 'reason': 'EXECUTION_MODEL_NOT_VALIDATED'}
         if not isinstance(features, Mapping) or reference_price <= 0 or atr <= 0:
@@ -129,13 +215,30 @@ class ModelPredictor:
             return {
                 **unavailable,
                 'available': True,
-                'reason': 'ML_REWARD_RISK_BELOW_SAFETY_FLOOR',
+                'reason': 'RISK_REWARD_BELOW_MINIMUM',
                 'direction': direction,
                 'confidence': confidence,
                 'model_version': bundle.get('version', 'unknown'),
             }
         center = reference_price + offset * atr
         half_width = width * atr / 2.0
+        zone_low = center - half_width
+        zone_high = center + half_width
+        if (
+            not np.isfinite(zone_low)
+            or not np.isfinite(zone_high)
+            or zone_low <= 0
+            or zone_high < zone_low
+            or zone_high - zone_low <= 0
+        ):
+            return {
+                **unavailable,
+                'available': True,
+                'reason': 'INVALID_ENTRY_ZONE',
+                'direction': direction,
+                'confidence': confidence,
+                'model_version': bundle.get('version', 'unknown'),
+            }
         stop_anchor = center + half_width if direction == 'BUY' else center - half_width
         stop_loss = (
             stop_anchor - stop_distance * atr
@@ -147,23 +250,48 @@ class ModelPredictor:
             if direction == 'BUY'
             else stop_anchor - target_distance * atr
         )
+        if (
+            (direction == 'BUY' and not (zone_low < stop_anchor and stop_loss < stop_anchor < take_profit))
+            or (direction == 'SELL' and not (zone_high > stop_anchor and stop_loss > stop_anchor > take_profit))
+        ):
+            return {
+                **unavailable,
+                'available': True,
+                'reason': 'INVALID_ENTRY_ZONE',
+                'direction': direction,
+                'confidence': confidence,
+                'model_version': bundle.get('version', 'unknown'),
+            }
         return {
             'available': True,
             'tradable': True,
             'mode': mode,
-            'reason': 'VALIDATED_ML_PLAN',
+            'reason': (
+                'FORCED_UNVALIDATED_ML_PLAN'
+                if forced_unvalidated
+                else 'VALIDATED_ML_PLAN'
+            ),
             'direction': direction,
             'confidence': confidence,
             'entry_price': center,
             'entry_zone_low': center - half_width,
             'entry_zone_high': center + half_width,
-            'entry_zone_source': f'validated_ml_{mode.lower()}_execution',
+            'entry_zone_source': (
+                f'forced_unvalidated_ml_{mode.lower()}_execution'
+                if forced_unvalidated
+                else f'validated_ml_{mode.lower()}_execution'
+            ),
             'stop_loss': stop_loss,
             'take_profit': take_profit,
             'stop_atr': stop_distance,
             'target_atr': target_distance,
             'model_version': bundle.get('version', 'unknown'),
             'validation_status': bundle.get('validation_status'),
+            'forced_unvalidated_override': forced_unvalidated,
+            'validation_rejections': (
+                bundle.get("metrics", {}).get("validation_rejections", [])
+                if forced_unvalidated else []
+            ),
         }
 
     def predict_trend(self, features):

@@ -12,6 +12,7 @@ optimizer_results.txt
 # Environment/secrets
 .env
 .env.*
+!.env.example
 
 # IDE
 .vscode/

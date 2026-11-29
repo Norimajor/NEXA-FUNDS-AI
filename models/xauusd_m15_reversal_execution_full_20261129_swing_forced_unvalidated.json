@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "mode": "SWING",
+  "classifier_estimator": "HistGradientBoostingClassifier",
+  "regressor_estimator": "HistGradientBoostingRegressor",
+  "classifier_max_iter": 60,
+  "regressor_max_iter": 60,
+  "internal_random_early_stopping": false,
+  "samples": 40411,
+  "training_samples": 24234,
+  "validation_samples": 8070,
+  "holdout_samples": 8083,
+  "purged_samples": 24,
+  "chronological_test_samples": 8083,
+  "training_action_counts": {
+    "NO_TRADE": 17631,
+    "BUY": 3193,
+    "SELL": 3410
+  },
+  "validation_action_counts": {
+    "NO_TRADE": 5742,
+    "BUY": 1108,
+    "SELL": 1220
+  },
+  "holdout_action_counts": {
+    "NO_TRADE": 5625,
+    "BUY": 1150,
+    "SELL": 1308
+  },
+  "holdout_predicted_action_counts": {
+    "NO_TRADE": 1214,
+    "BUY": 3292,
+    "SELL": 3577
+  },
+  "validation_classifier_balanced_accuracy": 0.6656109687078253,
+  "validation_trades": 3841,
+  "validation_net_atr": -325.53124177117553,
+  "validation_win_rate": 0.19109606873210103,
+  "validation_profit_factor": 0.8076686922905824,
+  "validation_risk_reward": 3.4188373664125886,
+  "validation_max_drawdown_atr": 343.7675057384436,
+  "validation_trade_counts": {
+    "BUY": 1568,
+    "SELL": 2273
+  },
+  "classifier_balanced_accuracy": 0.6682228722539851,
+  "minimum_confidence": 0.65,
+  "modeled_cost_atr": 0.05,
+  "holdout_trades": 3864,
+  "holdout_net_atr": -256.22308386092897,
+  "holdout_profit_factor": 0.8468347737861223,
+  "holdout_risk_reward": 3.263931012532442,
+  "holdout_mean_net_atr": -0.06631032191017826,
+  "holdout_win_rate": 0.20600414078674947,
+  "holdout_max_drawdown_atr": 292.44575865139836,
+  "holdout_trade_counts": {
+    "BUY": 1740,
+    "SELL": 2124
+  },
+  "max_stop_atr": 1.0,
+  "minimum_reward_risk": 1.5,
+  "training_seconds": 47.12906700000167,
+  "validation_seconds": 3.22875570000906,
+  "training_date_range": [
+    "2012-10-19 00:00:00+00:00",
+    "2023-12-22 13:15:00+00:00"
+  ],
+  "validation_date_range": [
+    "2023-12-26 03:15:00+00:00",
+    "2025-05-08 06:45:00+00:00"
+  ],
+  "holdout_date_range": [
+    "2025-05-08 19:45:00+00:00",
+    "2026-09-18 20:30:00+00:00"
+  ],
+  "validation_rejections": [
+    "holdout net return after modeled costs is not positive",
+    "holdout win rate below 0.45",
+    "holdout drawdown exceeds three maximum stop distances"
+  ],
+  "validation_status": "rejected",
+  "training_configuration": {
+    "horizon": 12,
+    "sample_strides_by_file": {
+      "XAUUSD_m_M15.csv": 4
+    },
+    "data_coverage_by_file": {
+      "XAUUSD_m_M15.csv": {
+        "raw_candles": 161904,
+        "valid_candles": 161904,
+        "first_valid_timestamp": "2011-11-02 00:00:00+00:00",
+        "last_valid_timestamp": "2026-09-18 23:45:00+00:00"
+      }
+    },
+    "execution_cost_atr": 0.05,
+    "execution_setup": "REVERSAL",
+    "input_file": "XAUUSD_m_M15.csv",
+    "diagnostic_rows": null,
+    "label_diagnostics": {
+      "action_distribution": {
+        "NO_TRADE": 29011,
+        "BUY": 5457,
+        "SELL": 5943
+      },
+      "sample_outcome_distribution": {
+        "not_eligible": 28984,
+        "positive_after_cost": 11400,
+        "no_future_fill": 27
+      },
+      "majority_to_minority_class_ratio": 5.316291002382261,
+      "buy_to_sell_ratio": 1.0890599230346345,
+      "candidate_plans_filled": 613197,
+      "candidate_plans_positive_after_cost": 422462,
+      "candidate_plans_negative_after_cost": 189185,
+      "candidate_plans_rejected_by_cost": 1550,
+      "candidate_plan_cost_rejection_rate": 0.0025277357847478055
+    },
+    "objective": "positive after-cost reversal-only holdout return subject to stop and drawdown gates"
+  },
+  "holdout_net_return_after_cost_atr": -256.22308386092897,
+  "deployment_override": {
+    "forced_unvalidated": true,
+    "reason": "Explicit operator request to activate the rejected M15 candidate; validation results are unchanged."
+  },
+  "promotion_status": "forced_unvalidated"
+}

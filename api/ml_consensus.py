@@ -1,8 +1,11 @@
 import os
 import logging
+import math
 import time
 import uuid
-from typing import Literal
+from datetime import datetime, timezone
+from threading import Lock
+from typing import Any, Literal
 from dotenv import load_dotenv
 from fastapi import APIRouter, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -19,6 +22,9 @@ logger = logging.getLogger("uvicorn.error")
 processor = MarketDataProcessor()
 prediction_threshold = float(os.getenv("MODEL_THRESHOLD", "0.62"))
 DEFAULT_TREND_MODEL_PATH = "models/xauusd_trend_500_directional_20261019.joblib"
+ML_ZONE_CACHE_TTL_SECONDS = 300
+_ml_zone_cache_lock = Lock()
+_ml_zone_cache: dict[str, dict[str, Any]] = {}
 
 
 def _execution_model_paths(timeframe: str) -> dict[str, str]:
@@ -78,6 +84,29 @@ m1_entry_engine = TradingEngine(ModelPredictor(
     prediction_threshold,
     execution_paths=_execution_model_paths("M1"),
 ))
+
+
+def _log_execution_model_statuses() -> None:
+    engines = {
+        "H1": h1_multi_engine,
+        "M30": m30_entry_engine,
+        "M15": m15_entry_engine,
+        "M5": m5_entry_engine,
+        "M1": m1_entry_engine,
+        "H4": h4_engine,
+    }
+    for timeframe, engine in engines.items():
+        for mode, status in engine.predictor.execution_load_status.items():
+            logger.info(
+                "[MODEL_LOAD] timeframe=%s mode=%s status=%s path=%s",
+                timeframe,
+                mode,
+                status["status"],
+                status.get("path") or "<not configured>",
+            )
+
+
+_log_execution_model_statuses()
 INGEST_API_KEY = os.getenv("INGEST_API_KEY", "")
 
 
@@ -218,6 +247,140 @@ def verify_api_key(
             raise HTTPException(status_code=401, detail="Invalid API key.")
 
 
+def _cache_ml_zone_result(result: dict[str, Any]) -> None:
+    symbol = str(result.get("symbol") or "").strip().upper()
+    if not symbol:
+        return
+    with _ml_zone_cache_lock:
+        _ml_zone_cache[symbol] = {
+            "received_at": datetime.now(timezone.utc).isoformat(),
+            "received_monotonic": time.monotonic(),
+            "result": result,
+        }
+
+
+def _validated_h1_aligned_zones(result: dict[str, Any]) -> list[dict[str, Any]]:
+    trend = result.get("trend_direction")
+    if trend not in {"BUY", "SELL"}:
+        return []
+
+    timeframes = result.get("timeframes")
+    if not isinstance(timeframes, dict):
+        return []
+
+    execution_modes = {
+        "h4": "SWING",
+        "h1": "SWING",
+        "m30": "SWING",
+        "m15": "SWING",
+        "m5": "SCALP",
+        "m1": "SCALP",
+    }
+    zones = []
+    for timeframe, mode in execution_modes.items():
+        plan = timeframes.get(timeframe)
+        if not isinstance(plan, dict):
+            continue
+        model_status = plan.get("execution_model_status")
+        forced_unvalidated = (
+            model_status == "forced_unvalidated"
+            and plan.get("forced_unvalidated_override") is True
+        )
+        if model_status != "validated" and not forced_unvalidated:
+            continue
+        if plan.get("poi_direction") != trend:
+            continue
+        try:
+            low = float(plan.get("poi_low") or 0.0)
+            high = float(plan.get("poi_high") or 0.0)
+            confidence = float(plan.get("execution_confidence") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if (
+            not math.isfinite(low)
+            or not math.isfinite(high)
+            or not math.isfinite(confidence)
+            or low <= 0
+            or high < low
+        ):
+            continue
+        zone = {
+            "timeframe": timeframe.upper(),
+            "mode": mode,
+            "direction": trend,
+            "zone_type": "DEMAND" if trend == "BUY" else "SUPPLY",
+            "low": low,
+            "high": high,
+            "source": plan.get("poi_source", "validated_ml_execution"),
+            "confidence": confidence,
+            "model_status": "forced_unvalidated" if forced_unvalidated else "validated",
+        }
+        if forced_unvalidated:
+            zone["validation_status"] = plan.get("validation_status", "rejected")
+            zone["forced_unvalidated_override"] = True
+        zones.append(zone)
+    return zones
+
+
+def _zone_generation_diagnostics(result: dict[str, Any]) -> dict[str, Any]:
+    trend = str(result.get("trend_direction") or "NONE")
+    trend_strength = float(result.get("trend_strength") or 0.0)
+    minimum_trend_confidence = float(
+        os.getenv("NEXA_TREND_MIN_CONFIDENCE", "0.55")
+    )
+    reasons: list[str] = []
+
+    if trend not in {"BUY", "SELL"}:
+        reasons.append("H1_MODEL_UNAVAILABLE" if trend == "RANGE" else "H1_MODEL_UNAVAILABLE")
+    elif trend_strength < minimum_trend_confidence:
+        reasons.append("H1_CONFIDENCE_TOO_LOW")
+
+    scalp_signal = str(result.get("scalp_signal") or "WAIT")
+    swing_signal = str(result.get("swing_signal") or "WAIT")
+    if trend in {"BUY", "SELL"}:
+        if scalp_signal not in {"WAIT", trend}:
+            reasons.append("LOWER_TIMEFRAME_DISAGREEMENT")
+        if swing_signal not in {"WAIT", trend}:
+            reasons.append("LOWER_TIMEFRAME_DISAGREEMENT")
+
+    timeframes = result.get("timeframes")
+    if isinstance(timeframes, dict):
+        for timeframe in ("H4", "H1", "M30", "M15", "M5", "M1"):
+            plan = timeframes.get(timeframe.lower())
+            if not isinstance(plan, dict):
+                continue
+            status = str(
+                plan.get("execution_model_status")
+                or "VALIDATED_EXECUTION_MODEL_UNAVAILABLE"
+            )
+            if status == "forced_unvalidated":
+                reasons.append(f"{timeframe}:FORCED_UNVALIDATED_OVERRIDE")
+                continue
+            if status != "validated":
+                reason_code = (
+                    status
+                    if status in {
+                        "EXECUTION_MODEL_NOT_CONFIGURED",
+                        "EXECUTION_MODEL_NOT_FOUND",
+                        "EXECUTION_MODEL_VALIDATION_FAILED",
+                        "EXECUTION_MODEL_SCHEMA_MISMATCH",
+                        "EXECUTION_MODEL_MODE_MISMATCH",
+                        "FEATURE_SCHEMA_MISMATCH",
+                        "RISK_REWARD_BELOW_MINIMUM",
+                        "INVALID_ENTRY_ZONE",
+                    }
+                    else "NO_VALID_EXECUTION_PLAN"
+                )
+                reasons.append(f"{timeframe}:{reason_code}")
+
+    return {
+        "h1_trend": trend,
+        "h1_confidence": trend_strength,
+        "minimum_h1_confidence": minimum_trend_confidence,
+        "reason_codes": list(dict.fromkeys(reasons)),
+    }
+
+
 def _trend_direction(result: dict) -> tuple[str, float]:
     direction = result.get("trend_direction")
     if direction not in {"BUY", "SELL", "RANGE"}:
@@ -229,40 +392,6 @@ def _default_risk_profile(mode: str, h4_aligned: bool) -> tuple[float, float]:
     if mode == "SWING":
         return 1.0, 1.5
     return (0.7, 1.0) if h4_aligned else (0.7, 0.8)
-
-
-def _matching_zone(zones, direction: str) -> dict:
-    if not isinstance(zones, list):
-        return {}
-    desired_type = "demand" if direction == "BUY" else "supply"
-    matches = [
-        zone for zone in zones
-        if isinstance(zone, dict)
-        and not zone.get("invalidated", False)
-        and str(zone.get("type") or zone.get("zone_type") or zone.get("kind") or "").lower() == desired_type
-    ]
-    if not matches:
-        return {}
-    return min(matches, key=lambda zone: float(zone.get("distance") or 1e9))
-
-
-def _zone_summary(zones: list[dict] | None) -> dict:
-    summary: dict[str, float] = {}
-    if not zones:
-        return summary
-    for side in ("BUY", "SELL"):
-        zone = _matching_zone(zones, side)
-        if not zone:
-            continue
-        low = float(zone.get("low") or 0.0)
-        high = float(zone.get("high") or 0.0)
-        mid = float(zone.get("mid") or ((low + high) / 2.0 if low and high else 0.0))
-        key = "demand" if side == "BUY" else "supply"
-        summary[f"{key}_low"] = low
-        summary[f"{key}_high"] = high
-        summary[f"{key}_mid"] = mid
-        summary[f"{key}_distance"] = float(zone.get("distance") or 0.0)
-    return summary
 
 
 def _entry_candidate(first: dict, second: dict, trend: str) -> tuple[str, float, dict]:
@@ -437,7 +566,6 @@ def _analyze_multi_timeframe(batch: MultiTimeframeCandleBatch) -> dict:
     timeframe_results = {}
     for timeframe, analysis in analyses.items():
         plan = execution_plans.get(timeframe, {})
-        zone_summary = _zone_summary(analysis.get("supply_demand_zones") or [])
         timeframe_results[timeframe.lower()] = {
             "signal": analysis.get("signal", "WAIT"),
             "direction": analysis.get("trend_direction", analysis.get("direction", "NONE")),
@@ -453,10 +581,15 @@ def _analyze_multi_timeframe(batch: MultiTimeframeCandleBatch) -> dict:
             "take_profit": float(plan.get("take_profit") or 0.0) if plan.get("tradable") else 0.0,
             "execution_confidence": float(plan.get("confidence") or 0.0),
             "execution_model_status": (
-                "validated" if plan.get("tradable")
+                "forced_unvalidated"
+                if plan.get("tradable") and plan.get("forced_unvalidated_override")
+                else "validated" if plan.get("tradable")
                 else plan.get("reason", "VALIDATED_EXECUTION_MODEL_UNAVAILABLE")
             ),
-            **zone_summary,
+            "validation_status": plan.get("validation_status", "unavailable"),
+            "forced_unvalidated_override": bool(
+                plan.get("forced_unvalidated_override")
+            ),
         }
     return {
         "symbol": batch.symbol.upper(),
@@ -527,7 +660,10 @@ def _analyze_multi_timeframe(batch: MultiTimeframeCandleBatch) -> dict:
         "planned_direction": signal,
         "poi_direction": signal if signal in {"BUY", "SELL"} and valid_zone else "NONE",
         "poi_reason": (
-            f"{mode} learned POI and exit plan from {selected_plan.get('model_version', 'unavailable')}"
+            f"WARNING: forced unvalidated {mode} POI and exit plan from "
+            f"{selected_plan.get('model_version', 'unavailable')}"
+            if valid_zone and selected_plan.get("forced_unvalidated_override")
+            else f"{mode} learned POI and exit plan from {selected_plan.get('model_version', 'unavailable')}"
             if valid_zone else (
                 f"H1 {trend} wait: validated M1/M15 POI available, but paired lower-TF confluence is not aligned"
                 if h1_trend_usable and (scalp_zone_valid or swing_zone_valid)
@@ -567,8 +703,14 @@ def _analyze_multi_timeframe(batch: MultiTimeframeCandleBatch) -> dict:
         "execution_confidence": float(selected_plan.get("confidence") or 0.0),
         "execution_model_version": selected_plan.get("model_version", "unavailable"),
         "execution_model_status": (
-            "validated" if valid_zone and mode in {"SCALP", "SWING"}
+            "forced_unvalidated"
+            if valid_zone and selected_plan.get("forced_unvalidated_override")
+            else "validated" if valid_zone and mode in {"SCALP", "SWING"}
             else selected_plan.get("reason", "VALIDATED_EXECUTION_MODEL_UNAVAILABLE")
+        ),
+        "validation_status": selected_plan.get("validation_status", "unavailable"),
+        "forced_unvalidated_override": bool(
+            selected_plan.get("forced_unvalidated_override")
         ),
         "risk_stop_atr": stop_atr,
         "risk_target_atr": target_atr,
@@ -596,8 +738,6 @@ def _analyze_multi_timeframe(batch: MultiTimeframeCandleBatch) -> dict:
             if zone_key in {
                 "poi_direction", "poi_low", "poi_high", "poi_source", "stop_loss",
                 "take_profit", "execution_confidence", "execution_model_status",
-                "demand_low", "demand_high", "demand_mid", "demand_distance",
-                "supply_low", "supply_high", "supply_mid", "supply_distance",
             }
         },
         "model_version": "|".join(
@@ -624,7 +764,9 @@ def ml_predict_consensus_endpoint(
         batch.m5_candles,
         batch.m1_candles,
     )):
-        return _analyze_multi_timeframe(batch)
+        result = _analyze_multi_timeframe(batch)
+        _cache_ml_zone_result(result)
+        return result
     try:
         h1 = _prepare_and_analyze(
             batch.h1_candles,
@@ -779,7 +921,7 @@ def ml_predict_consensus_endpoint(
         f"{setup_reason}; context {setup_context}; POI {poi_reason}; entry {entry_status}"
     )
 
-    return {
+    result = {
         "symbol": batch.symbol.upper(),
         "timeframe": "H1+M15",
         "signal": signal,
@@ -867,4 +1009,78 @@ def ml_predict_consensus_endpoint(
         "potential_bearish_reversal_source": m15_levels.get("potential_bearish_reversal_source", "unavailable"),
         "breakout_up": m15_levels.get("breakout_up") or 0.0,
         "breakout_down": m15_levels.get("breakout_down") or 0.0,
+    }
+    _cache_ml_zone_result(result)
+    return result
+
+
+@ml_router.get("/api/ml/zones/{symbol}")
+def get_latest_ml_zones(
+    symbol: str,
+    request: Request,
+    x_api_key: str | None = Header(default=None),
+):
+    verify_api_key(
+        x_api_key,
+        allow_loopback=True,
+        client_host=request.client.host if request.client else None,
+    )
+    normalized_symbol = symbol.strip().upper()
+    with _ml_zone_cache_lock:
+        snapshot = _ml_zone_cache.get(normalized_symbol)
+    if snapshot is None:
+        return {
+            "symbol": normalized_symbol,
+            "status": "no_prediction",
+            "has_zones": False,
+            "is_fresh": False,
+            "reason": "No consensus prediction has been received for this symbol.",
+            "zones": [],
+        }
+
+    result = snapshot["result"]
+    age_seconds = max(0.0, time.monotonic() - snapshot["received_monotonic"])
+    is_fresh = age_seconds <= ML_ZONE_CACHE_TTL_SECONDS
+    zones = _validated_h1_aligned_zones(result)
+    timeframe_results = result.get("timeframes")
+    execution_model_statuses = {
+        timeframe.upper(): (
+            plan.get("execution_model_status", "unavailable")
+            if isinstance(plan, dict)
+            else "unavailable"
+        )
+        for timeframe, plan in timeframe_results.items()
+    } if isinstance(timeframe_results, dict) else {}
+    has_fresh_zones = is_fresh and bool(zones)
+    status = (
+        "stale_prediction" if not is_fresh
+        else "zones_available" if zones
+        else "no_aligned_ml_zones"
+    )
+    diagnostics = _zone_generation_diagnostics(result)
+    primary_reason = (
+        "WARNING: forced unvalidated execution-model zones aligned with the H1 trend."
+        if has_fresh_zones and any(
+            zone.get("forced_unvalidated_override") for zone in zones
+        )
+        else "Fresh, validated execution-model zones aligned with the H1 trend."
+        if has_fresh_zones
+        else "No fresh validated execution-model zone passed all consensus gates."
+        if is_fresh
+        else "The last prediction is stale; request a fresh consensus update."
+    )
+    return {
+        "symbol": normalized_symbol,
+        "status": status,
+        "has_zones": has_fresh_zones,
+        "is_fresh": is_fresh,
+        "age_seconds": round(age_seconds, 1),
+        "expires_after_seconds": ML_ZONE_CACHE_TTL_SECONDS,
+        "updated_at": snapshot["received_at"],
+        "h1_trend": result.get("trend_direction", "NONE"),
+        "execution_model_statuses": execution_model_statuses,
+        "diagnostics": diagnostics,
+        "zones": zones if is_fresh else [],
+        "last_known_zones": zones if not is_fresh else [],
+        "reason": primary_reason,
     }

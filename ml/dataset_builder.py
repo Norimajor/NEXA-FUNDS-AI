@@ -1,13 +1,13 @@
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pandas as pd
 
-from core.channel_detector import ChannelDetector
 from core.data_processor import MarketDataProcessor
 from core.feature_engine import FEATURE_NAMES, FeatureEngine
 from core.market_structure import MarketStructureAnalyzer
-from core.supply_demand_detector import SupplyDemandDetector
 from core.trend_engine import (
     MARKET_TREND_LOOKBACK,
     training_market_trend,
@@ -25,36 +25,51 @@ class DatasetBuilder:
         stop_atr=1.0,
         target_atr=1.5,
         grid_target_distance=None,
-        include_context_detectors=True,
         include_execution_targets=False,
         execution_cost_atr=0.05,
+        execution_reversal_only=False,
+        report_timings=False,
+        execution_modes=("SCALP", "SWING"),
     ):
         self.horizon, self.stop_atr, self.target_atr = horizon, stop_atr, target_atr
         self.grid_target_distance = grid_target_distance
-        self.include_context_detectors = include_context_detectors
         self.include_execution_targets = include_execution_targets
         self.execution_cost_atr = execution_cost_atr
+        self.execution_reversal_only = execution_reversal_only
+        self.report_timings = report_timings
+        self.execution_modes = tuple(execution_modes)
+        if not self.execution_modes or not set(self.execution_modes).issubset({"SCALP", "SWING"}):
+            raise ValueError("Execution modes must include SCALP, SWING, or both.")
         if not np.isfinite(execution_cost_atr) or execution_cost_atr < 0:
             raise ValueError("execution_cost_atr must be finite and non-negative.")
-        self.channels, self.zones = ChannelDetector(), SupplyDemandDetector()
         self.structure, self.features = MarketStructureAnalyzer(), FeatureEngine()
         self.processor = MarketDataProcessor()
 
     def _adverse_excursion_atr(self, future: pd.DataFrame, entry: float, atr: float, direction: str) -> float:
         if atr <= 0 or future.empty:
             return 0.0
+        return self._adverse_excursion_arrays(
+            future["high"].to_numpy(dtype=float),
+            future["low"].to_numpy(dtype=float),
+            entry,
+            atr,
+            direction,
+        )
+
+    def _adverse_excursion_arrays(self, highs, lows, entry, atr, direction):
+        if atr <= 0 or len(highs) == 0:
+            return 0.0
         target_distance = self.grid_target_distance or self.target_atr * atr
         target = entry + target_distance if direction == "BUY" else entry - target_distance
-        adverse_distance = 0.0
-        for candle in future.itertuples():
-            if direction == "BUY":
-                adverse_distance = max(adverse_distance, entry - float(candle.low))
-                target_reached = float(candle.high) >= target
-            else:
-                adverse_distance = max(adverse_distance, float(candle.high) - entry)
-                target_reached = float(candle.low) <= target
-            if target_reached:
-                break
+        if direction == "BUY":
+            adverse_moves = entry - lows
+            target_hits = highs >= target
+        else:
+            adverse_moves = highs - entry
+            target_hits = lows <= target
+        target_indices = np.flatnonzero(target_hits)
+        last_index = int(target_indices[0]) if len(target_indices) else len(highs) - 1
+        adverse_distance = max(0.0, float(np.max(adverse_moves[: last_index + 1])))
         return float(np.clip(adverse_distance / atr, 0.1, 5.0))
 
     def _ensure_features(self, candles: pd.DataFrame) -> pd.DataFrame:
@@ -74,43 +89,94 @@ class DatasetBuilder:
 
     @staticmethod
     def _first_barrier(future: pd.DataFrame, entry: float, atr: float, direction: str, stop_atr: float, target_atr: float) -> str:
+        return DatasetBuilder._first_barrier_arrays(
+            future["high"].to_numpy(dtype=float),
+            future["low"].to_numpy(dtype=float),
+            entry,
+            atr,
+            direction,
+            stop_atr,
+            target_atr,
+        )
+
+    @staticmethod
+    def _first_barrier_arrays(
+        future_high,
+        future_low,
+        entry: float,
+        atr: float,
+        direction: str,
+        stop_atr: float,
+        target_atr: float,
+    ) -> str:
         if atr <= 0:
             return "none"
         target = entry + target_atr * atr if direction == "BUY" else entry - target_atr * atr
         stop = entry - stop_atr * atr if direction == "BUY" else entry + stop_atr * atr
-        for candle in future.itertuples():
-            target_hit = float(candle.high) >= target if direction == "BUY" else float(candle.low) <= target
-            stop_hit = float(candle.low) <= stop if direction == "BUY" else float(candle.high) >= stop
-            if target_hit and stop_hit:
+        target_hits = future_high >= target if direction == "BUY" else future_low <= target
+        stop_hits = future_low <= stop if direction == "BUY" else future_high >= stop
+        event_indices = np.flatnonzero(target_hits | stop_hits)
+        if len(event_indices):
+            first = int(event_indices[0])
+            if target_hits[first] and stop_hits[first]:
                 return "ambiguous"
-            if target_hit:
-                return "target"
-            if stop_hit:
-                return "stop"
+            return "target" if target_hits[first] else "stop"
         return "none"
 
     def _future_context(self, hist: pd.DataFrame, future: pd.DataFrame, atr: float, entry: float):
-        ref_high = hist["high"].iloc[-self.horizon :].max() if len(hist) >= self.horizon else hist["high"].max()
-        ref_low = hist["low"].iloc[-self.horizon :].min() if len(hist) >= self.horizon else hist["low"].min()
-        trend_bias, trend_move_atr = training_trend_bias(hist["close"], atr)
-        up_move = float(future["high"].max() - entry)
-        down_move = float(entry - future["low"].min())
-        future_return = float((future["close"].iloc[-1] - entry) / max(atr, 1e-8))
-        future_peak = float((future["high"].max() - entry) / max(atr, 1e-8))
-        future_trough = float((entry - future["low"].min()) / max(atr, 1e-8))
-        swing_stop_buy_atr = float(np.clip((entry - future["low"].min()) / max(atr, 1e-8), 0.1, 5.0))
-        swing_target_buy_atr = float(np.clip((future["high"].max() - entry) / max(atr, 1e-8), 0.1, 5.0))
-        swing_stop_sell_atr = float(np.clip((future["high"].max() - entry) / max(atr, 1e-8), 0.1, 5.0))
-        swing_target_sell_atr = float(np.clip((entry - future["low"].min()) / max(atr, 1e-8), 0.1, 5.0))
+        return self._future_context_arrays(
+            hist["high"].to_numpy(dtype=float),
+            hist["low"].to_numpy(dtype=float),
+            hist["close"].to_numpy(dtype=float),
+            future["high"].to_numpy(dtype=float),
+            future["low"].to_numpy(dtype=float),
+            future["close"].to_numpy(dtype=float),
+            atr,
+            entry,
+        )
 
-        breakout_up = bool(future["high"].max() >= ref_high + self.stop_atr * atr and future_return > self.stop_atr)
-        breakout_down = bool(future["low"].min() <= ref_low - self.stop_atr * atr and future_return < -self.stop_atr)
+    def _future_context_arrays(
+        self, hist_high, hist_low, hist_close, future_high, future_low,
+        future_close, atr, entry,
+    ):
+        ref_high = float(np.max(hist_high[-self.horizon :]))
+        ref_low = float(np.min(hist_low[-self.horizon :]))
+        trend_bias, trend_move_atr = training_trend_bias(hist_close, atr)
+        high_max = float(future_high.max())
+        low_min = float(future_low.min())
+        atr_denominator = max(atr, 1e-8)
+        up_move = high_max - entry
+        down_move = entry - low_min
+        future_return = float((future_close[-1] - entry) / atr_denominator)
+        future_peak = float((high_max - entry) / atr_denominator)
+        future_trough = float((entry - low_min) / atr_denominator)
+        swing_stop_buy_atr = float(np.clip((entry - low_min) / atr_denominator, 0.1, 5.0))
+        swing_target_buy_atr = float(np.clip((high_max - entry) / atr_denominator, 0.1, 5.0))
+        swing_stop_sell_atr = float(np.clip((high_max - entry) / atr_denominator, 0.1, 5.0))
+        swing_target_sell_atr = float(np.clip((entry - low_min) / atr_denominator, 0.1, 5.0))
 
-        failed_up = bool(future["high"].max() >= ref_high + self.stop_atr * atr and future["close"].iloc[-1] < ref_high + 0.25 * max(atr, 1e-8))
-        failed_down = bool(future["low"].min() <= ref_low - self.stop_atr * atr and future["close"].iloc[-1] > ref_low - 0.25 * max(atr, 1e-8))
+        breakout_up = bool(
+            high_max >= ref_high + self.stop_atr * atr and future_return > self.stop_atr
+        )
+        breakout_down = bool(
+            low_min <= ref_low - self.stop_atr * atr and future_return < -self.stop_atr
+        )
 
-        buy_barrier = self._first_barrier(future, entry, atr, "BUY", self.stop_atr, self.target_atr)
-        sell_barrier = self._first_barrier(future, entry, atr, "SELL", self.stop_atr, self.target_atr)
+        failed_up = bool(
+            high_max >= ref_high + self.stop_atr * atr
+            and future_close[-1] < ref_high + 0.25 * max(atr, 1e-8)
+        )
+        failed_down = bool(
+            low_min <= ref_low - self.stop_atr * atr
+            and future_close[-1] > ref_low - 0.25 * max(atr, 1e-8)
+        )
+
+        buy_barrier = self._first_barrier_arrays(
+            future_high, future_low, entry, atr, "BUY", self.stop_atr, self.target_atr
+        )
+        sell_barrier = self._first_barrier_arrays(
+            future_high, future_low, entry, atr, "SELL", self.stop_atr, self.target_atr
+        )
         reversal_up = bool(trend_bias < 0 and buy_barrier == "target")
         reversal_down = bool(trend_bias > 0 and sell_barrier == "target")
         continuation_up = bool(trend_bias > 0 and buy_barrier == "target")
@@ -134,8 +200,12 @@ class DatasetBuilder:
             "reversal_down": reversal_down,
             "continuation_up": continuation_up,
             "continuation_down": continuation_down,
-            "grid_interval_buy_atr": self._adverse_excursion_atr(future, entry, atr, "BUY"),
-            "grid_interval_sell_atr": self._adverse_excursion_atr(future, entry, atr, "SELL"),
+            "grid_interval_buy_atr": self._adverse_excursion_arrays(
+                future_high, future_low, entry, atr, "BUY"
+            ),
+            "grid_interval_sell_atr": self._adverse_excursion_arrays(
+                future_high, future_low, entry, atr, "SELL"
+            ),
             "swing_stop_buy_atr": swing_stop_buy_atr,
             "swing_target_buy_atr": swing_target_buy_atr,
             "swing_stop_sell_atr": swing_stop_sell_atr,
@@ -166,40 +236,71 @@ class DatasetBuilder:
     def build(self, candles: pd.DataFrame, sample_stride=1) -> pd.DataFrame:
         if sample_stride < 1:
             raise ValueError("sample_stride must be at least 1.")
-        df = self._ensure_features(candles.copy())
+        df = self._ensure_features(candles)
+        arrays = {
+            column: df[column].to_numpy(copy=False)
+            for column in df.columns
+        }
         rows: list[dict] = []
         min_index = max(250, self.horizon * 3)
         history_size = max(
             MARKET_TREND_LOOKBACK,
-            self.channels.lookback,
-            self.zones.lookback,
             self.structure.lookback,
             self.horizon,
             5,
         )
+        feature_seconds = 0.0
+        structure_seconds = 0.0
+        feature_engine_seconds = 0.0
+        label_seconds = 0.0
+        execution_label_seconds = 0.0
         for i in range(min_index, len(df) - self.horizon, sample_stride):
-            hist = df.iloc[max(0, i + 1 - history_size) : i + 1]
-            channel = self.channels.detect(hist) if self.include_context_detectors else []
-            channel = channel[0] if channel else None
-            zones = self.zones.detect(hist) if self.include_context_detectors else []
-            structure = self.structure.analyze(hist)
-            f = self.features.build(hist, channel, zones, structure)
-            atr = float(hist.iloc[-1].get("atr_14", 0.0) or 0.0)
-            entry = float(hist.iloc[-1].close)
-            future = df.iloc[i + 1 : i + 1 + self.horizon]
-            if future.empty:
+            hist_start = max(0, i + 1 - history_size)
+            hist_end = i + 1
+            sample_feature_started = time.perf_counter()
+            structure_started = time.perf_counter()
+            structure = self.structure.analyze_arrays(
+                arrays["swing_high"],
+                arrays["swing_low"],
+                arrays.get("swing_high_price", arrays["high"]),
+                arrays.get("swing_low_price", arrays["low"]),
+                hist_start,
+                hist_end,
+            )
+            structure_seconds += time.perf_counter() - structure_started
+            feature_started = time.perf_counter()
+            f = self.features.build_from_arrays(
+                arrays, hist_start, hist_end, structure
+            )
+            feature_engine_seconds += time.perf_counter() - feature_started
+            atr = float(arrays["atr_14"][i] or 0.0)
+            entry = float(arrays["close"][i])
+            future_start = i + 1
+            future_end = min(future_start + self.horizon, len(df))
+            feature_seconds += time.perf_counter() - sample_feature_started
+            if future_start >= future_end:
                 continue
-            context = self._future_context(hist, future, atr, entry)
-            if len(hist) >= MARKET_TREND_LOOKBACK:
+            label_started = time.perf_counter()
+            context = self._future_context_arrays(
+                arrays["high"][hist_start:hist_end],
+                arrays["low"][hist_start:hist_end],
+                arrays["close"][hist_start:hist_end],
+                arrays["high"][future_start:future_end],
+                arrays["low"][future_start:future_end],
+                arrays["close"][future_start:future_end],
+                atr,
+                entry,
+            )
+            if hist_end - hist_start >= MARKET_TREND_LOOKBACK:
                 market_trend, market_trend_move_atr = training_market_trend(
-                    hist["close"], atr
+                    arrays["close"][hist_start:hist_end], atr
                 )
             else:
                 market_trend, market_trend_move_atr = None, None
             label_index, label_name, direction = self._label_from_context(context)
             setup_type = label_name.rsplit("_", 1)[0] if direction != "NONE" else "no_edge"
             row = {
-                "timestamp": hist.iloc[-1].timestamp,
+                "timestamp": arrays["timestamp"][i],
                 "entry": entry,
                 "label": int(label_index),
                 "label_name": label_name,
@@ -233,18 +334,42 @@ class DatasetBuilder:
                 }
             )
             if self.include_execution_targets:
-                future_atr = future[["open", "high", "low", "close"]].to_numpy(dtype=float)
+                future_atr = np.column_stack(
+                    (
+                        arrays["open"][future_start:future_end],
+                        arrays["high"][future_start:future_end],
+                        arrays["low"][future_start:future_end],
+                        arrays["close"][future_start:future_end],
+                    )
+                ).astype(float, copy=False)
                 future_atr = (future_atr - entry) / max(atr, 1e-8)
                 row["_future_ohlc_atr"] = future_atr
-                for mode in ("SCALP", "SWING"):
+                for mode in self.execution_modes:
+                    execution_started = time.perf_counter()
                     plan = label_execution_plan(
-                        future_atr, mode, self.execution_cost_atr
+                        future_atr,
+                        mode,
+                        self.execution_cost_atr,
+                        allowed_direction=(
+                            direction if setup_type == "reversal" else "NONE"
+                        ) if self.execution_reversal_only else None,
                     )
                     prefix = mode.lower()
                     for key, value in plan.items():
                         row[f"{prefix}_{key}"] = value
+                    execution_label_seconds += time.perf_counter() - execution_started
             rows.append(row)
+            label_seconds += time.perf_counter() - label_started
 
         if not rows:
             raise ValueError("No valid labelled examples were generated from the available history.")
+        if self.report_timings:
+            print(
+                f"[timing] feature/structure generation: {feature_seconds:.3f}s; "
+                f"structure analysis: {structure_seconds:.3f}s; "
+                f"feature engine: {feature_engine_seconds:.3f}s; "
+                f"label generation: {label_seconds:.3f}s; "
+                f"execution-plan labels: {execution_label_seconds:.3f}s; "
+                f"rows generated: {len(rows)}"
+            )
         return pd.DataFrame(rows)

@@ -1,0 +1,94 @@
+{
+  "schema_version": 1,
+  "mode": "SCALP",
+  "samples": 47758,
+  "training_samples": 28642,
+  "validation_samples": 9540,
+  "holdout_samples": 9552,
+  "purged_samples": 24,
+  "chronological_test_samples": 9552,
+  "training_action_counts": {
+    "NO_TRADE": 19876,
+    "BUY": 4280,
+    "SELL": 4486
+  },
+  "validation_action_counts": {
+    "NO_TRADE": 6674,
+    "BUY": 1337,
+    "SELL": 1529
+  },
+  "holdout_action_counts": {
+    "NO_TRADE": 6604,
+    "BUY": 1401,
+    "SELL": 1547
+  },
+  "holdout_predicted_action_counts": {
+    "NO_TRADE": 1475,
+    "BUY": 3919,
+    "SELL": 4158
+  },
+  "validation_classifier_balanced_accuracy": 0.6658857489271842,
+  "validation_trades": 5029,
+  "validation_net_atr": -313.2152861671875,
+  "validation_win_rate": 0.1596738914297077,
+  "validation_profit_factor": 0.81405408639054,
+  "validation_risk_reward": 4.2841750549021445,
+  "validation_max_drawdown_atr": 322.6241439523909,
+  "validation_trade_counts": {
+    "BUY": 2147,
+    "SELL": 2882
+  },
+  "classifier_balanced_accuracy": 0.6617830511213422,
+  "minimum_confidence": 0.65,
+  "modeled_cost_atr": 0.05,
+  "holdout_trades": 4822,
+  "holdout_net_atr": -299.6846142013748,
+  "holdout_profit_factor": 0.8142976322046156,
+  "holdout_risk_reward": 4.258755575147652,
+  "holdout_mean_net_atr": -0.06214944301148377,
+  "holdout_win_rate": 0.1605143094151804,
+  "holdout_max_drawdown_atr": 309.7100149793865,
+  "holdout_trade_counts": {
+    "BUY": 2228,
+    "SELL": 2594
+  },
+  "max_stop_atr": 0.75,
+  "minimum_reward_risk": 1.5,
+  "training_seconds": 15.9857966999989,
+  "validation_seconds": 1.2221196999889798,
+  "training_date_range": [
+    "2012-10-19 00:00:00+00:00",
+    "2024-01-10 06:40:00+00:00"
+  ],
+  "validation_date_range": [
+    "2024-01-10 17:30:00+00:00",
+    "2025-05-15 17:35:00+00:00"
+  ],
+  "holdout_date_range": [
+    "2025-05-16 05:25:00+00:00",
+    "2026-09-18 22:10:00+00:00"
+  ],
+  "validation_rejections": [
+    "holdout net return after modeled costs is not positive",
+    "holdout win rate below 0.45",
+    "holdout drawdown exceeds three maximum stop distances"
+  ],
+  "validation_status": "rejected",
+  "training_configuration": {
+    "horizon": 12,
+    "sample_strides_by_file": {
+      "XAUUSD_m_M5.csv": 10
+    },
+    "execution_cost_atr": 0.05,
+    "execution_setup": "REVERSAL",
+    "input_file": "XAUUSD_m_M5.csv",
+    "diagnostic_rows": null,
+    "objective": "positive after-cost reversal-only holdout return subject to stop and drawdown gates"
+  },
+  "holdout_net_return_after_cost_atr": -299.6846142013748,
+  "deployment_override": {
+    "forced_unvalidated": true,
+    "reason": "Explicit operator request to activate the rejected candidate; validation results are unchanged."
+  },
+  "promotion_status": "forced_unvalidated"
+}

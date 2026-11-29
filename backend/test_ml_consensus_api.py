@@ -11,6 +11,23 @@ from backend.api import app
 
 
 class MlConsensusApiTests(unittest.TestCase):
+    def test_zone_diagnostics_report_h1_confidence_and_missing_models(self):
+        result = {
+            "trend_direction": "BUY",
+            "trend_strength": 0.40,
+            "scalp_signal": "SELL",
+            "swing_signal": "WAIT",
+            "timeframes": {
+                "m1": {
+                    "execution_model_status": "EXECUTION_MODEL_NOT_CONFIGURED",
+                }
+            },
+        }
+        diagnostics = ml_consensus._zone_generation_diagnostics(result)
+        self.assertIn("H1_CONFIDENCE_TOO_LOW", diagnostics["reason_codes"])
+        self.assertIn("LOWER_TIMEFRAME_DISAGREEMENT", diagnostics["reason_codes"])
+        self.assertIn("M1:EXECUTION_MODEL_NOT_CONFIGURED", diagnostics["reason_codes"])
+
     def test_trend_default_points_to_explicitly_selected_directional_candidate(self):
         self.assertEqual(
             ml_consensus.DEFAULT_TREND_MODEL_PATH,
@@ -19,6 +36,8 @@ class MlConsensusApiTests(unittest.TestCase):
 
     def setUp(self):
         self.client = TestClient(app)
+        with ml_consensus._ml_zone_cache_lock:
+            ml_consensus._ml_zone_cache.clear()
         now = datetime.now(timezone.utc)
         candles = [
             {
@@ -485,8 +504,8 @@ class MlConsensusApiTests(unittest.TestCase):
         self.assertEqual(result["scalp_poi_direction"], "NONE")
         self.assertEqual(result["swing_poi_direction"], "NONE")
         self.assertFalse(result["entry_triggered"])
-        self.assertEqual(result["timeframes"]["h4"]["demand_low"], 97.0)
-        self.assertEqual(result["timeframes"]["h4"]["supply_high"], 103.0)
+        self.assertNotIn("demand_low", result["timeframes"]["h4"])
+        self.assertNotIn("supply_high", result["timeframes"]["h4"])
         self.assertEqual(result["poi_direction"], "NONE")
         self.assertEqual(result["m1_poi_direction"], "BUY")
 
@@ -532,7 +551,7 @@ class MlConsensusApiTests(unittest.TestCase):
         self.assertEqual(result["poi_direction"], "NONE")
         self.assertEqual(result["entry_zone_low"], 0.0)
         self.assertEqual(result["entry_status"], "NO_ENTRY_ZONE")
-        self.assertGreater(result["m1_demand_low"], 0.0)
+        self.assertNotIn("m1_demand_low", result)
 
     def test_six_timeframe_route_allows_h1_direction_when_optional_h4_disagrees(self):
         candle = self.payload["h1_candles"]
@@ -635,3 +654,145 @@ class MlConsensusApiTests(unittest.TestCase):
         self.assertEqual(result["risk_stop_atr"], 1.0)
         self.assertEqual(result["risk_target_atr"], 1.5)
         self.assertEqual(result["execution_atr"], 0.5)
+
+    def test_ml_zones_endpoint_returns_only_fresh_validated_h1_aligned_pois(self):
+        ml_consensus._cache_ml_zone_result({
+            "symbol": "TESTPAIR",
+            "trend_direction": "BUY",
+            "timeframes": {
+                "h1": {
+                    "execution_model_status": "validated",
+                    "poi_direction": "BUY",
+                    "poi_low": 99.0,
+                    "poi_high": 100.0,
+                    "poi_source": "validated_ml_swing_execution",
+                    "execution_confidence": 0.8,
+                },
+                "m15": {
+                    "execution_model_status": "unavailable",
+                    "poi_direction": "BUY",
+                    "poi_low": 98.0,
+                    "poi_high": 99.0,
+                },
+                "m5": {
+                    "execution_model_status": "validated",
+                    "poi_direction": "SELL",
+                    "poi_low": 101.0,
+                    "poi_high": 102.0,
+                },
+            },
+        })
+
+        with patch.object(ml_consensus, "INGEST_API_KEY", ""):
+            response = self.client.get("/api/ml/zones/testpair")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["status"], "zones_available")
+        self.assertTrue(result["has_zones"])
+        self.assertTrue(result["is_fresh"])
+        self.assertEqual(result["execution_model_statuses"]["H1"], "validated")
+        self.assertEqual(result["execution_model_statuses"]["M15"], "unavailable")
+        self.assertEqual(
+            result["zones"],
+            [{
+                "timeframe": "H1",
+                "mode": "SWING",
+                "direction": "BUY",
+                "zone_type": "DEMAND",
+                "low": 99.0,
+                "high": 100.0,
+                "source": "validated_ml_swing_execution",
+                "confidence": 0.8,
+                "model_status": "validated",
+            }],
+        )
+
+    def test_ml_zones_endpoint_labels_forced_unvalidated_zones_with_warning(self):
+        ml_consensus._cache_ml_zone_result({
+            "symbol": "XAUUSD",
+            "trend_direction": "BUY",
+            "timeframes": {
+                "m15": {
+                    "execution_model_status": "forced_unvalidated",
+                    "forced_unvalidated_override": True,
+                    "validation_status": "rejected",
+                    "poi_direction": "BUY",
+                    "poi_low": 2338.0,
+                    "poi_high": 2340.0,
+                    "poi_source": "forced_unvalidated_ml_swing_execution",
+                    "execution_confidence": 0.75,
+                },
+                "m5": {
+                    "execution_model_status": "forced_unvalidated",
+                    "forced_unvalidated_override": True,
+                    "validation_status": "rejected",
+                    "poi_direction": "BUY",
+                    "poi_low": 2340.0,
+                    "poi_high": 2342.0,
+                    "poi_source": "forced_unvalidated_ml_scalp_execution",
+                    "execution_confidence": 0.8,
+                },
+            },
+        })
+
+        with patch.object(ml_consensus, "INGEST_API_KEY", ""):
+            response = self.client.get("/api/ml/zones/XAUUSD")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["status"], "zones_available")
+        self.assertTrue(result["has_zones"])
+        self.assertEqual(
+            result["execution_model_statuses"]["M5"], "forced_unvalidated"
+        )
+        self.assertEqual(
+            result["execution_model_statuses"]["M15"], "forced_unvalidated"
+        )
+        self.assertIn("WARNING", result["reason"])
+        swing_zone = next(
+            zone for zone in result["zones"] if zone["timeframe"] == "M15"
+        )
+        self.assertEqual(swing_zone["model_status"], "forced_unvalidated")
+        self.assertEqual(swing_zone["validation_status"], "rejected")
+        self.assertTrue(swing_zone["forced_unvalidated_override"])
+
+    def test_ml_zones_endpoint_reports_when_symbol_has_no_prediction(self):
+        with patch.object(ml_consensus, "INGEST_API_KEY", ""):
+            response = self.client.get("/api/ml/zones/UNKNOWNPAIR")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "no_prediction")
+        self.assertFalse(response.json()["has_zones"])
+
+    def test_ml_zones_endpoint_does_not_report_expired_zones_as_current(self):
+        ml_consensus._cache_ml_zone_result({
+            "symbol": "STALEPAIR",
+            "trend_direction": "SELL",
+            "timeframes": {
+                "m5": {
+                    "execution_model_status": "validated",
+                    "poi_direction": "SELL",
+                    "poi_low": 101.0,
+                    "poi_high": 102.0,
+                    "execution_confidence": 0.75,
+                },
+            },
+        })
+        with ml_consensus._ml_zone_cache_lock:
+            ml_consensus._ml_zone_cache["STALEPAIR"]["received_monotonic"] = (
+                ml_consensus.time.monotonic()
+                - ml_consensus.ML_ZONE_CACHE_TTL_SECONDS
+                - 1
+            )
+
+        with patch.object(ml_consensus, "INGEST_API_KEY", ""):
+            response = self.client.get("/api/ml/zones/stalepair")
+
+        self.assertEqual(response.status_code, 200, response.text)
+        result = response.json()
+        self.assertEqual(result["status"], "stale_prediction")
+        self.assertFalse(result["is_fresh"])
+        self.assertFalse(result["has_zones"])
+        self.assertEqual(len(result["zones"]), 0)
+        self.assertEqual(len(result["last_known_zones"]), 1)

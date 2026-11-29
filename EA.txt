@@ -190,6 +190,8 @@ double ml_scalp_stop_atr=0, ml_scalp_target_atr=0, ml_scalp_atr=0;
 double ml_swing_poi_low=0, ml_swing_poi_high=0, ml_swing_poi_confidence=0;
 double ml_swing_stop_atr=0, ml_swing_target_atr=0, ml_swing_atr=0;
 double ml_tf_demand_low[6], ml_tf_demand_high[6], ml_tf_supply_low[6], ml_tf_supply_high[6];
+double ml_tf_poi_low[6], ml_tf_poi_high[6];
+string ml_tf_poi_direction[6], ml_tf_poi_source[6];
 double ml_model_class_probability=0, ml_runner_up_probability=0;
 double ml_breakout_up=0, ml_breakout_down=0;
 double ml_stop_loss=0, ml_take_profit=0, ml_grid_spacing=0;
@@ -738,6 +740,10 @@ void RemoveMLContextZones() {
         ObjectDelete(0,ml_poi_prefix+key+"SUPPLY_ZONE");
         ObjectDelete(0,ml_poi_prefix+key+"SUPPLY_LABEL");
     }
+    ObjectDelete(0,ml_poi_prefix+"TF_H1_POI_ZONE");
+    ObjectDelete(0,ml_poi_prefix+"TF_H1_POI_LABEL");
+    ObjectDelete(0,ml_poi_prefix+"TF_M5_POI_ZONE");
+    ObjectDelete(0,ml_poi_prefix+"TF_M5_POI_LABEL");
 }
 void RemoveMLPointOfInterest() {
     ObjectDelete(0,ml_poi_prefix+"ZONE");
@@ -786,6 +792,18 @@ void DrawMLPointOfInterest() {
     datetime left=now-seconds*20;
     datetime right=now+seconds*6;
     bool h1_directional=ml_trend_direction=="BUY" || ml_trend_direction=="SELL";
+    string timeframe_names[6]={"H4","H1","M30","M15","M5","M1"};
+    for(int poi_tf=1;poi_tf<=4;poi_tf+=3) {
+        if(h1_directional && ml_tf_poi_direction[poi_tf]==ml_trend_direction &&
+           ml_tf_poi_low[poi_tf]>0 && ml_tf_poi_high[poi_tf]>=ml_tf_poi_low[poi_tf]) {
+            string execution_mode=poi_tf==1?"SWING":"SCALP";
+            DrawMLPriceZone("TF_"+timeframe_names[poi_tf]+"_POI_",
+                StringFormat("NEXA ML %s %s %s POI",ml_trend_direction,
+                    timeframe_names[poi_tf],execution_mode),
+                ml_tf_poi_low[poi_tf],ml_tf_poi_high[poi_tf],
+                ml_trend_direction=="BUY"?DashGreen():DashRed(),left,right);
+        }
+    }
     bool valid_scalp=h1_directional && ml_scalp_poi_direction==ml_trend_direction &&
         ml_scalp_poi_low>0 && ml_scalp_poi_high>=ml_scalp_poi_low;
     bool valid_swing=h1_directional && ml_swing_poi_direction==ml_trend_direction &&
@@ -1560,6 +1578,16 @@ bool IsGoldSymbol() {
     StringToUpper(symbol);
     return StringFind(symbol,"XAUUSD")>=0 || StringFind(symbol,"GOLD")>=0;
 }
+bool IsAllowedMLExecutionSource(string source,string mode) {
+    // Forced sources are emitted only by the backend's explicit unvalidated override.
+    if(mode=="SCALP")
+        return source=="validated_ml_scalp_execution" ||
+            source=="forced_unvalidated_ml_scalp_execution";
+    if(mode=="SWING")
+        return source=="validated_ml_swing_execution" ||
+            source=="forced_unvalidated_ml_swing_execution";
+    return false;
+}
 bool IsScalpMode() { return runtime_ml_enabled && active_trading_mode=="SCALP"; }
 double PipSize() { return (_Digits==3 || _Digits==5) ? _Point*10.0 : _Point; }
 double ScalpPipSize() { return IsGoldSymbol()?0.10:PipSize(); }
@@ -1643,6 +1671,38 @@ bool AcceptMLPrediction(string body) {
     ExtractMLJsonNumber(body,"swing_poi_low",ml_swing_poi_low);
     ExtractMLJsonNumber(body,"swing_poi_high",ml_swing_poi_high);
     ExtractMLJsonNumber(body,"swing_poi_confidence",ml_swing_poi_confidence);
+
+    // Fallback for servers that expose valid POIs per timeframe but omit selected mode POIs.
+    if(ml_scalp_poi_low<=0 || ml_scalp_poi_high<ml_scalp_poi_low) {
+        string m1_poi_direction="NONE",m1_poi_source="unavailable";
+        double m1_poi_low=0,m1_poi_high=0;
+        ExtractMLJsonString(body,"m1_poi_direction",m1_poi_direction);
+        ExtractMLJsonString(body,"m1_poi_source",m1_poi_source);
+        ExtractMLJsonNumber(body,"m1_poi_low",m1_poi_low);
+        ExtractMLJsonNumber(body,"m1_poi_high",m1_poi_high);
+        if(m1_poi_low>0 && m1_poi_high>=m1_poi_low &&
+           (m1_poi_direction=="BUY" || m1_poi_direction=="SELL")) {
+            ml_scalp_poi_direction=m1_poi_direction;
+            ml_scalp_poi_source=m1_poi_source;
+            ml_scalp_poi_low=m1_poi_low;
+            ml_scalp_poi_high=m1_poi_high;
+        }
+    }
+    if(ml_swing_poi_low<=0 || ml_swing_poi_high<ml_swing_poi_low) {
+        string m15_poi_direction="NONE",m15_poi_source="unavailable";
+        double m15_poi_low=0,m15_poi_high=0;
+        ExtractMLJsonString(body,"m15_poi_direction",m15_poi_direction);
+        ExtractMLJsonString(body,"m15_poi_source",m15_poi_source);
+        ExtractMLJsonNumber(body,"m15_poi_low",m15_poi_low);
+        ExtractMLJsonNumber(body,"m15_poi_high",m15_poi_high);
+        if(m15_poi_low>0 && m15_poi_high>=m15_poi_low &&
+           (m15_poi_direction=="BUY" || m15_poi_direction=="SELL")) {
+            ml_swing_poi_direction=m15_poi_direction;
+            ml_swing_poi_source=m15_poi_source;
+            ml_swing_poi_low=m15_poi_low;
+            ml_swing_poi_high=m15_poi_high;
+        }
+    }
     ExtractMLJsonNumber(body,"swing_stop_atr",ml_swing_stop_atr);
     ExtractMLJsonNumber(body,"swing_target_atr",ml_swing_target_atr);
     ExtractMLJsonNumber(body,"swing_atr",ml_swing_atr);
@@ -1659,14 +1719,14 @@ bool AcceptMLPrediction(string body) {
     // Compatibility fallback for ML responses that provide only a selected entry zone.
     // This preserves drawing and live-zone checks without weakening the H1/lower-TF gates.
     if(ml_scalp_poi_low<=0 && ml_entry_zone_low>0 && ml_entry_zone_high>=ml_entry_zone_low &&
-       ml_entry_zone_source=="validated_ml_scalp_execution") {
+       IsAllowedMLExecutionSource(ml_entry_zone_source,"SCALP")) {
         ml_scalp_poi_direction=ml_trend_direction=="BUY"||ml_trend_direction=="SELL"?ml_trend_direction:"NONE";
         ml_scalp_poi_source=ml_entry_zone_source;
         ml_scalp_poi_low=ml_entry_zone_low;
         ml_scalp_poi_high=ml_entry_zone_high;
     }
     if(ml_swing_poi_low<=0 && ml_entry_zone_low>0 && ml_entry_zone_high>=ml_entry_zone_low &&
-       ml_entry_zone_source=="validated_ml_swing_execution") {
+       IsAllowedMLExecutionSource(ml_entry_zone_source,"SWING")) {
         ml_swing_poi_direction=ml_trend_direction=="BUY"||ml_trend_direction=="SELL"?ml_trend_direction:"NONE";
         ml_swing_poi_source=ml_entry_zone_source;
         ml_swing_poi_low=ml_entry_zone_low;
@@ -1675,6 +1735,19 @@ bool AcceptMLPrediction(string body) {
     string timeframe_keys[6]={"h4","h1","m30","m15","m5","m1"};
     for(int tf=0;tf<ArraySize(timeframe_keys);tf++) {
         string key=timeframe_keys[tf];
+        ml_tf_poi_direction[tf]="NONE";
+        ml_tf_poi_source[tf]="unavailable";
+        ml_tf_poi_low[tf]=0;
+        ml_tf_poi_high[tf]=0;
+        ExtractMLJsonString(body,key+"_poi_direction",ml_tf_poi_direction[tf]);
+        ExtractMLJsonString(body,key+"_poi_source",ml_tf_poi_source[tf]);
+        ExtractMLJsonNumber(body,key+"_poi_low",ml_tf_poi_low[tf]);
+        ExtractMLJsonNumber(body,key+"_poi_high",ml_tf_poi_high[tf]);
+        if(ml_tf_poi_low[tf]<=0 || ml_tf_poi_high[tf]<ml_tf_poi_low[tf]) {
+            ml_tf_poi_direction[tf]="NONE";
+            ml_tf_poi_low[tf]=0;
+            ml_tf_poi_high[tf]=0;
+        }
         ExtractMLJsonNumber(body,key+"_demand_low",ml_tf_demand_low[tf]);
         ExtractMLJsonNumber(body,key+"_demand_high",ml_tf_demand_high[tf]);
         ExtractMLJsonNumber(body,key+"_supply_low",ml_tf_supply_low[tf]);
@@ -1799,7 +1872,7 @@ bool AcceptMLPrediction(string body) {
         if(selected_signal=="BUY" || selected_signal=="SELL") {
             bool valid_scalp_zone=ml_entry_zone_low>0 &&
                 ml_entry_zone_high>=ml_entry_zone_low &&
-                ml_entry_zone_source=="validated_ml_scalp_execution";
+                IsAllowedMLExecutionSource(ml_entry_zone_source,"SCALP");
             bool valid_scalp_candle=ml_entry_candle_low>0 && ml_entry_candle_high>=ml_entry_candle_low;
             if(!valid_scalp_zone) {
                 selected_mode="WAIT";
@@ -1807,7 +1880,7 @@ bool AcceptMLPrediction(string body) {
                 ml_planned_direction="WAIT";
                 ml_entry_direction="WAIT";
                 ml_entry_triggered=false;
-                ml_entry_status="NO_VALIDATED_ML_ZONE";
+                ml_entry_status="NO_ALLOWED_ML_ZONE";
             } else {
                 ml_entry_triggered=valid_scalp_candle &&
                     ml_entry_candle_low<=ml_entry_zone_high && ml_entry_candle_high>=ml_entry_zone_low;
@@ -2034,6 +2107,10 @@ void ClearMLPrediction(string reason) {
         ml_tf_demand_high[tf]=0;
         ml_tf_supply_low[tf]=0;
         ml_tf_supply_high[tf]=0;
+        ml_tf_poi_direction[tf]="NONE";
+        ml_tf_poi_source[tf]="unavailable";
+        ml_tf_poi_low[tf]=0;
+        ml_tf_poi_high[tf]=0;
     }
     ml_breakout_up=0; ml_breakout_down=0;
     ml_bullish_reversal_source="unavailable"; ml_bearish_reversal_source="unavailable";
@@ -2293,7 +2370,7 @@ bool SelectTouchedMLExecutionZone() {
         MLTimeframesAlignedForMode(side,"SCALP") &&
         ml_scalp_poi_direction==side && ml_scalp_poi_low>0 &&
         ml_scalp_poi_high>=ml_scalp_poi_low &&
-        ml_scalp_poi_source=="validated_ml_scalp_execution" &&
+        IsAllowedMLExecutionSource(ml_scalp_poi_source,"SCALP") &&
         ml_scalp_stop_atr>0 && ml_scalp_target_atr>0 && ml_scalp_atr>0 &&
         ml_scalp_poi_confidence>=MathMax(SCALP_MIN_ML_CONFIDENCE,runtime_ml_execution_confidence) &&
         executable_price>=ml_scalp_poi_low && executable_price<=ml_scalp_poi_high;
@@ -2301,7 +2378,7 @@ bool SelectTouchedMLExecutionZone() {
         MLTimeframesAlignedForMode(side,"SWING") &&
         ml_swing_poi_direction==side && ml_swing_poi_low>0 &&
         ml_swing_poi_high>=ml_swing_poi_low &&
-        ml_swing_poi_source=="validated_ml_swing_execution" &&
+        IsAllowedMLExecutionSource(ml_swing_poi_source,"SWING") &&
         ml_swing_stop_atr>0 && ml_swing_target_atr>0 && ml_swing_atr>0 &&
         executable_price>=ml_swing_poi_low && executable_price<=ml_swing_poi_high;
     if(!scalp_allowed && !swing_allowed) return false;
@@ -2468,6 +2545,9 @@ void ExecuteHighProbabilityTrade(ENUM_ORDER_TYPE trade_type,int signal_strength,
     }
     double entry_price=trade_type==ORDER_TYPE_BUY?SymbolInfoDouble(_Symbol,SYMBOL_ASK):SymbolInfoDouble(_Symbol,SYMBOL_BID),stop_loss=0,take_profit=0;
     if(!MLProtectionValid(trade_type,entry_price)) { Print("[NEXA][BLOCK] ATR protection unavailable (ATR=",DoubleToString(CurrentATR(),_Digits),", ML multipliers missing or below broker stop level)"); return; }
+    if(StringFind(ml_entry_zone_source,"forced_unvalidated_ml_")==0)
+        Print("[NEXA][WARNING] Executing forced-unvalidated ML plan; validation_status remains rejected | source=",
+            ml_entry_zone_source," version=",ml_prediction_model_version);
     CalculateStopLossAndTakeProfit(trade_type,entry_price,stop_loss,take_profit);
     double lot_size=CalculateLotSize(entry_price,stop_loss);
     if(lot_size<=0||stop_loss<=0||take_profit<=0){ Print("Invalid order parameters for ",active_trading_mode," mode"); return; }
